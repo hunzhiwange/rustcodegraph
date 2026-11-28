@@ -23,6 +23,14 @@ jobs:
           ref: ${{ fromJson(inputs.plan).announcement_tag }}
           submodules: true
       - uses: ./.github/actions/prepare-grammars
+      - name: Check the release checkout
+        shell: bash
+        run: |
+          changes="$(git status --porcelain --untracked-files=all)"
+          if [[ -n "$changes" ]]; then
+            printf 'Unexpected files in the release checkout:\n%s\n' "$changes" >&2
+            exit 1
+          fi
       - name: Authenticate with crates.io
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
@@ -83,7 +91,8 @@ jobs:
               return 0
             fi
 
-            cargo publish -p "${crate}" --locked
+            # Cargo includes the prepared parsers even though Git ignores .grammar-build.
+            cargo publish -p "${crate}" --locked --allow-dirty
             wait_for_crate "${crate}" "${version}"
           }
 
