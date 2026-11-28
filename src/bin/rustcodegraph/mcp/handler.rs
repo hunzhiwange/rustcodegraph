@@ -50,11 +50,13 @@ pub(crate) fn handle_mcp_message<R: BufRead, W: Write>(
                 }),
             )
         }
-        "tools/list" => return write_mcp_wire_message(
-            writer,
-            &mcp_success(id, json!({ "tools": mcp_tool_definitions() })),
-            wire,
-        ),
+        "tools/list" => {
+            return write_mcp_wire_message(
+                writer,
+                &mcp_success(id, json!({ "tools": mcp_tool_definitions() })),
+                wire,
+            );
+        }
         "resources/list" => mcp_success(id, json!({ "resources": [] })),
         "prompts/list" => mcp_success(id, json!({ "prompts": [] })),
         "tools/call" => {

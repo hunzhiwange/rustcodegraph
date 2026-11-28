@@ -261,7 +261,11 @@ mod unindexed_workspace_session_policy {
         );
         let tools = res["result"]["tools"].as_array().expect("tool catalog");
         assert_eq!(tools.len(), 8, "{tools:?}");
-        assert!(tools.iter().any(|tool| tool["name"] == "rustcodegraph_status"));
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == "rustcodegraph_status")
+        );
 
         let call = request(
             &mut child,
@@ -273,7 +277,9 @@ mod unindexed_workspace_session_policy {
             }),
         );
         assert_eq!(call["result"]["isError"], false);
-        let text = call["result"]["content"][0]["text"].as_str().expect("setup guidance");
+        let text = call["result"]["content"][0]["text"]
+            .as_str()
+            .expect("setup guidance");
         assert!(text.contains("rustcodegraph init -i"), "{text}");
         assert!(!temp_dir.path().join(".rustcodegraph").exists());
     }

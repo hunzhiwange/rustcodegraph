@@ -85,7 +85,10 @@ fn case_006_default_roots() {
             if name == "project" {
                 assert!(text.contains("RustCodeGraph Status"), "{text}");
             } else {
-                assert!(text.contains("No RustCodeGraph project is loaded"), "{text}");
+                assert!(
+                    text.contains("No RustCodeGraph project is loaded"),
+                    "{text}"
+                );
             }
         }
         if name == "project" {
