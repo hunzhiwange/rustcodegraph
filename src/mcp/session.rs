@@ -1,7 +1,6 @@
 //! Per-connection MCP session state translated from `session.ts`.
 //!
-//! session 负责 MCP initialize/tools/list 的项目发现。未索引时返回 inactive
-//! instructions 和空 tools，避免 agent 反复调用会失败的工具。
+//! 会话负责项目发现，工具列表独立于项目索引状态。
 
 use std::path::{Path, PathBuf};
 
@@ -63,6 +62,7 @@ impl<T: JsonRpcTransport> MCPSession<T> {
         name: &str,
         args: &serde_json::Map<String, Value>,
     ) -> super::tools::ToolResult {
+        self.retry_init_if_needed();
         self.engine
             .get_tool_handler()
             .execute_in_session(name, args, &mut self.explore_state)
@@ -122,14 +122,7 @@ impl<T: JsonRpcTransport> MCPSession<T> {
     }
 
     pub fn handle_tools_list(&mut self, request: &JsonRpcRequest) {
-        // tools/list 是第二次初始化机会：有些客户端 initialize 不带 roots，
-        // 但当前 cwd 或显式 hint 已经足够找到 `.rustcodegraph/`。
-        self.retry_init_if_needed();
-        let listed = if self.engine.has_default_code_graph() {
-            self.engine.get_tool_handler().get_tools()
-        } else {
-            Vec::new()
-        };
+        let listed = self.engine.get_tool_handler().get_tools();
         self.transport
             .send_result(request.id.clone(), json!({ "tools": listed }));
     }

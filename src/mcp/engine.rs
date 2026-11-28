@@ -1,7 +1,7 @@
 //! Shared MCP engine translated from `engine.ts`.
 //!
 //! engine 持有 session 级的 ToolHandler 和项目路径提示，但尽量延迟打开
-//! SQLite。未索引工作区必须表现为空工具列表，而不是一组会失败的工具。
+//! SQLite。
 
 use std::path::{Path, PathBuf};
 
@@ -70,8 +70,6 @@ impl MCPEngine {
             .set_default_project_hint(search_from.as_ref().to_string_lossy().to_string());
         if let Some(root) = find_nearest_code_graph_root(search_from.as_ref()) {
             self.project_path = Some(root);
-            // Runtime backend open is deferred; keep loaded=false so tools/list
-            // can still model the unindexed/empty-tools behavior until wired.
         } else {
             self.project_path = Some(search_from.as_ref().to_path_buf());
         }

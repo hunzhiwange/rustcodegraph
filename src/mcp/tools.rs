@@ -87,7 +87,7 @@ type CatchUpGate = Arc<Mutex<Option<Box<dyn FnOnce() -> Result<(), String> + Sen
 
 #[derive(Clone, Default)]
 pub struct ToolHandler {
-    // default_project_loaded 决定 tools/list 是否暴露工具；project_root 是真正
+    // default_project_loaded 记录默认索引是否可用；project_root 是真正
     // 打开 CodeGraph 的位置，hint 只用于未索引提示和后续 root 发现。
     default_project_loaded: bool,
     default_project_hint: Option<String>,

@@ -353,11 +353,8 @@ mod mcp_project_resolution_via_roots_list_issue_196 {
     }
 
     #[test]
-    fn tools_list_resolves_the_project_from_client_roots_before_returning_empty_tools() {
+    fn tools_list_returns_before_requesting_client_roots() {
         let cwd_dir = TempDir::new("codegraph-mcp-cwd-");
-        let project_dir = TempDir::new("codegraph-mcp-proj-");
-        let mut cg = CodeGraph::init_sync(project_dir.path()).expect("CodeGraph should initialize");
-        cg.close();
 
         let mut child = spawn_server(cwd_dir.path());
 
@@ -393,20 +390,6 @@ mod mcp_project_resolution_via_roots_list_issue_196 {
             }),
         );
 
-        let roots_req = wait_for_message(
-            &mut child.messages,
-            |m| m.get("method").and_then(Value::as_str) == Some("roots/list"),
-            5_000,
-        );
-        send(
-            &mut child,
-            json!({
-                "jsonrpc": "2.0",
-                "id": roots_req.get("id").cloned().expect("roots/list id should exist"),
-                "result": { "roots": [{ "uri": file_uri(project_dir.path()), "name": "proj" }] },
-            }),
-        );
-
         let resp = wait_for_message(
             &mut child.messages,
             |m| m.get("id") == Some(&json!(1)),
@@ -415,7 +398,7 @@ mod mcp_project_resolution_via_roots_list_issue_196 {
         let tools = resp["result"]["tools"]
             .as_array()
             .expect("tools/list should return an array");
-        assert!(!tools.is_empty(), "{resp}");
+        assert_eq!(tools.len(), 8, "{resp}");
         assert!(
             tools
                 .iter()

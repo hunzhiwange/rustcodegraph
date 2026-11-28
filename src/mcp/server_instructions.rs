@@ -104,13 +104,12 @@ style; no special budget or pointer syntax is needed.
 - No live correctness validation — that's still the TypeScript compiler / test suite / linter's job. RustCodeGraph supplements those with structural context they don't have.
 "####;
 
-pub const SERVER_INSTRUCTIONS_UNINDEXED: &str = r####"# RustCodeGraph — inactive (workspace not indexed)
+pub const SERVER_INSTRUCTIONS_UNINDEXED: &str = r####"# RustCodeGraph — workspace not indexed
 
-This workspace has no RustCodeGraph index (no `.rustcodegraph/` directory), so no
-rustcodegraph tools are available this session. Work with your built-in tools as
-usual.
+RustCodeGraph tools are listed on connection. To use them, pass an indexed
+project's path as `projectPath` or build an index for the current workspace.
+Use your built-in tools for projects without an index.
 
 Indexing is the user's decision — do not run it yourself. If the user asks
-about RustCodeGraph, they can enable it by running `rustcodegraph init -i` in the
-project root and starting a new session.
+about RustCodeGraph, they can run `rustcodegraph init -i` in the project root.
 "####;

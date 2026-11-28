@@ -17,7 +17,7 @@ fn case_023_follow_up_uses_existing_explore_input() {
 }
 
 #[test]
-fn case_023_inactive_workspace_does_not_offer_budget_guidance() {
+fn case_023_unindexed_workspace_does_not_offer_budget_guidance() {
     let text = instructions::SERVER_INSTRUCTIONS_UNINDEXED;
     assert!(!text.contains("output budget"));
     assert!(!text.contains("previously returned source"));

@@ -1,13 +1,8 @@
 //! Unindexed-workspace session policy tests.
 //!
-//! An MCP session attached to a workspace with no .rustcodegraph/ must go quiet
-//! rather than fail loudly: `initialize` returns the short "inactive"
-//! instructions variant (not the full playbook), `tools/list` returns an
-//! EMPTY list, and a tool call that still arrives (cross-project
-//! `projectPath`, or a host that skips tools/list) answers with a
-//! SUCCESS-shaped guidance message - never `isError: true`. One or two early
-//! isError responses teach an agent to abandon codegraph for the whole
-//! session; that observed failure mode is what this suite guards.
+//! A workspace without an index gets short setup instructions and a complete
+//! tool list. Calls targeting that workspace return guidance as successful
+//! tool responses.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -218,7 +213,7 @@ mod unindexed_workspace_session_policy {
     use super::*;
 
     #[test]
-    fn initialize_returns_the_short_inactive_instructions_not_the_playbook() {
+    fn initialize_returns_short_instructions_when_the_workspace_has_no_index() {
         let temp_dir = TempDir::new("codegraph-unindexed-");
         fs::write(temp_dir.path().join("index.ts"), "export const x = 1;\n")
             .expect("fixture should be written");
@@ -237,18 +232,17 @@ mod unindexed_workspace_session_policy {
             .as_str()
             .expect("initialize should include instructions");
 
-        assert!(instructions.to_ascii_lowercase().contains("inactive"));
+        assert!(instructions.contains("workspace not indexed"));
         assert!(
             instructions.contains("rustcodegraph init"),
             "{instructions}"
         );
-        // The full playbook must NOT be sent into a session where every call fails.
         assert!(!instructions.contains("Tool selection by intent"));
         assert!(!instructions.contains("rustcodegraph_explore"));
     }
 
     #[test]
-    fn tools_list_returns_an_empty_list_when_the_workspace_has_no_index() {
+    fn tools_are_listed_before_an_index_exists_and_calls_explain_setup() {
         let temp_dir = TempDir::new("codegraph-unindexed-");
         let mut child = spawn_server(temp_dir.path());
         let _ = request(
@@ -265,7 +259,23 @@ mod unindexed_workspace_session_policy {
             &mut child,
             json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
         );
-        assert_eq!(res["result"]["tools"], json!([]));
+        let tools = res["result"]["tools"].as_array().expect("tool catalog");
+        assert_eq!(tools.len(), 8, "{tools:?}");
+        assert!(tools.iter().any(|tool| tool["name"] == "rustcodegraph_status"));
+
+        let call = request(
+            &mut child,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "rustcodegraph_status", "arguments": {} },
+            }),
+        );
+        assert_eq!(call["result"]["isError"], false);
+        let text = call["result"]["content"][0]["text"].as_str().expect("setup guidance");
+        assert!(text.contains("rustcodegraph init -i"), "{text}");
+        assert!(!temp_dir.path().join(".rustcodegraph").exists());
     }
 
     #[test]
@@ -294,7 +304,7 @@ mod unindexed_workspace_session_policy {
             .as_str()
             .expect("initialize should include instructions");
         assert!(instructions.contains("Tool selection by intent"));
-        assert!(!instructions.to_ascii_lowercase().contains("inactive"));
+        assert!(!instructions.contains("workspace not indexed"));
 
         let list = request(
             &mut child,
@@ -303,11 +313,7 @@ mod unindexed_workspace_session_policy {
         let tools = list["result"]["tools"]
             .as_array()
             .expect("tools/list should return an array");
-        // A 1-file project triggers the pre-existing tiny-repo tool gating in
-        // the TypeScript server. The contract under test is
-        // "indexed -> tools are PRESENT", in contrast to the unindexed empty
-        // list above.
-        assert!(tools.len() >= 3, "{tools:?}");
+        assert_eq!(tools.len(), 8, "{tools:?}");
         assert!(
             tools
                 .iter()

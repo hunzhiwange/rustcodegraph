@@ -115,7 +115,7 @@ fn connection_has_schema(conn: &Connection) -> bool {
 }
 
 pub(crate) fn is_sqlite_initialized(project_root: &Path) -> bool {
-    // MCP tools/list 依赖这个快速检查决定是否暴露工具；必须同时确认文件和 schema。
+    // 索引可用性要求数据库文件存在且包含预期的 schema。
     let path = database_path(project_root);
     path.exists() && sqlite_file_has_schema(&path)
 }

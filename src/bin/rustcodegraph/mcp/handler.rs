@@ -37,7 +37,6 @@ pub(crate) fn handle_mcp_message<R: BufRead, W: Write>(
         "initialize" => {
             session.capture_initialize_params(message.get("params"));
             let initialized = super::session::default_project_active(&session.project_root);
-            // 未索引时仍完成 initialize，但返回 inactive instructions；tools/list 再决定是否暴露工具。
             mcp_success(
                 id,
                 json!({
@@ -51,17 +50,11 @@ pub(crate) fn handle_mcp_message<R: BufRead, W: Write>(
                 }),
             )
         }
-        "tools/list" => {
-            if !super::session::default_project_active(&session.project_root) {
-                maybe_resolve_project_from_client_roots(session, reader, writer, wire)?;
-            }
-            let initialized = super::session::default_project_active(&session.project_root);
-            // 空工具列表是最清晰的“当前项目未激活”信号，比暴露会失败的工具更不容易误导 agent。
-            mcp_success(
-                id,
-                json!({ "tools": if initialized { mcp_tool_definitions() } else { Vec::<Value>::new() } }),
-            )
-        }
+        "tools/list" => return write_mcp_wire_message(
+            writer,
+            &mcp_success(id, json!({ "tools": mcp_tool_definitions() })),
+            wire,
+        ),
         "resources/list" => mcp_success(id, json!({ "resources": [] })),
         "prompts/list" => mcp_success(id, json!({ "prompts": [] })),
         "tools/call" => {
@@ -157,7 +150,7 @@ fn maybe_resolve_project_from_client_roots<R: BufRead, W: Write>(
     session.roots_attempted = true;
 
     // 有些 host 初始化时不给 rootUri，但支持 server-initiated roots/list；
-    // 只尝试一次，避免在每次 tools/list/tools/call 上阻塞读循环。
+    // 只在第一次需要解析默认项目的工具调用上尝试。
     let request_id = session.next_roots_request_id();
     let request_id_value = Value::String(request_id.clone());
     write_mcp_wire_message(
@@ -190,7 +183,7 @@ fn has_mcp_project_path(arguments: &Value) -> bool {
 
 fn not_indexed_mcp_message(searched: &Path) -> String {
     format!(
-        "No RustCodeGraph project is loaded for this session.\nSearched for a .rustcodegraph/ directory starting from: {}\nIf this project is indexed, pass projectPath to the tool call or add --path to the MCP server config. If the project has no index, continue with built-in tools; indexing is the user's decision.",
+        "No RustCodeGraph project is loaded for this session.\nSearched for a .rustcodegraph/ directory starting from: {}\nTo use an indexed project, pass projectPath or set --path in the MCP server config. To index this project, run rustcodegraph init -i in the project root; indexing is the user's decision.",
         searched.display()
     )
 }
