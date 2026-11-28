@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 
+## [2.0.2] - 2026-11-28
+
+### Fixes
+
+- Restore crates.io packaging so RustCodeGraph can be installed with Cargo.
+
 ## [2.0.1] - 2026-11-28
 
 ### New Features
@@ -282,3 +288,4 @@
 [1.2.11]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v1.2.11
 [2.0.0]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.0
 [2.0.1]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.1
+[2.0.2]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.2
