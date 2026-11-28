@@ -185,7 +185,7 @@ jobs:
               x86_64-apple-darwin) arch=x86_64 ;;
               *) continue ;;
             esac
-            tar -xOf "target/distrib/rustcodegraph-$target.tar.xz" "$target/rustcodegraph" > "$binary"
+            tar -xOf "target/distrib/rustcodegraph-$target.tar.xz" "rustcodegraph-$target/rustcodegraph" > "$binary"
             /usr/bin/lipo "$binary" -verify_arch "$arch"
             build_version="$(xcrun vtool -show-build "$binary")"
             printf '%s\n' "$build_version"
