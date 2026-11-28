@@ -56,6 +56,17 @@ fn case_006_default_roots() {
                 serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})
             )
             .unwrap();
+            writeln!(
+                input,
+                "{}",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "rustcodegraph_status", "arguments": {} }
+                })
+            )
+            .unwrap();
             if roots {
                 writeln!(input, "{}", serde_json::json!({"jsonrpc":"2.0","id":"roots/list:1","result":{"roots":[{"uri":format!("file://{}", root.display())}]}})).unwrap();
             }
@@ -68,10 +79,14 @@ fn case_006_default_roots() {
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
             let list = lines.iter().find(|v| v["id"] == 2).unwrap();
-            assert_eq!(
-                list["result"]["tools"].as_array().unwrap().is_empty(),
-                name != "project"
-            );
+            assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+            let call = lines.iter().find(|v| v["id"] == 3).unwrap();
+            let text = call["result"]["content"][0]["text"].as_str().unwrap();
+            if name == "project" {
+                assert!(text.contains("RustCodeGraph Status"), "{text}");
+            } else {
+                assert!(text.contains("No RustCodeGraph project is loaded"), "{text}");
+            }
         }
         if name == "project" {
             assert!(resolve_daemon_root(Some(&root)).is_some());
