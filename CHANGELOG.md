@@ -2,11 +2,16 @@
 
 ## [Unreleased]
 
+
+## [2.0.1] - 2026-11-28
+
 ### New Features
 
 - Resume release publishing from a previous GitHub Actions run without rebuilding platform artifacts or installer packages.
 
 ### Fixes
+
+- Discover all eight RustCodeGraph MCP tools on connection, and get setup guidance when a tool call targets the unindexed workspace.
 
 - Keep GitHub releases tied to their existing version tags so publishing can succeed after newer workflow changes reach the default branch.
 
@@ -276,3 +281,4 @@
 [1.2.10]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v1.2.10
 [1.2.11]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v1.2.11
 [2.0.0]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.0
+[2.0.1]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.1
