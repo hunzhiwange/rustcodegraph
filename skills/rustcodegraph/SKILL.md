@@ -7,12 +7,14 @@ description: 通过 `rustcodegraph` 命令行界面使用 RustCodeGraph 理解�
 
 将 RustCodeGraph 作为预计算代码地图使用：符号搜索、源码片段、
 调用边、影响半径和受影响测试都来自本地 `.rustcodegraph/` 索引。
-优先通过本技能调用 `~/.rustcodegraph/bin/rustcodegraph` 命令行界面。
+通过独立安装的外部 `rustcodegraph` CLI 使用索引。
+优先使用 PATH 中的 `rustcodegraph`。
+CLI 未安装或不可执行时，回退普通代码搜索与文件读取，不自动安装。
 
 ## 首次检查
 
 1. 从项目根目录工作，或传入 `-p <project-root>` / `--path <project-root>`。
-2. 如果 `.rustcodegraph/` 存在，用 `rustcodegraph status` 检查索引是否可用和统计信息。
+2. 如果 `.rustcodegraph/` 存在，用 `rustcodegraph status` 检查新鲜度。
 3. 如果没有 `.rustcodegraph/`，不要自动初始化，除非用户要求启用/索引
    RustCodeGraph。告诉用户命令是 `rustcodegraph init -i`，然后在本轮继续
    使用普通工具。
@@ -52,7 +54,7 @@ rustcodegraph query handleRequest --json
 
 ```bash
 rustcodegraph node AuthMiddleware
-rustcodegraph node --file app/auth.py --offset 80 --limit 120
+rustcodegraph node --file src/auth.ts --offset 80 --limit 120
 ```
 
 在重构或行为变更前使用图命令：
@@ -67,25 +69,24 @@ rustcodegraph impact AuthMiddleware --depth 3
 
 ```bash
 git diff --name-only | rustcodegraph affected --stdin --quiet
-rustcodegraph affected app/auth.py --filter "tests/e2e/*"
+rustcodegraph affected src/auth.ts --filter "e2e/*"
 ```
 
 当其他脚本或工具需要稳定的机器可读输出时，添加 `--json`。
 
 ## 新鲜度
 
-- CLI 是当前推荐入口；不要假设有 MCP 文件观察器在后台替本轮会话保鲜。
-- 切换分支、`git pull`、更新生成代码或批量编辑后，先运行 `rustcodegraph sync`，
+- 切换分支、更新生成代码或批量编辑后，先运行 `rustcodegraph sync`，
   再依赖命令行界面的回答。
-- 如果用户刚要求修改过代码，后续继续用 RustCodeGraph 分析该区域前，也先运行
-  `rustcodegraph sync`。
 - 如果 `status` 显示没有文件，或某个命令提示项目未初始化，在用户选择索引之前，
   停止为该项目使用 RustCodeGraph。
 
 ## 使用规则
 
+- 遵守当前 shell 的工作区和命令权限；技能不会扩大文件或命令访问范围。
+
 - 将 `explore` 输出视为已经读过的源码上下文；不要立刻用 `grep` 或文件读取重复检查。
-- 只有在处理未索引文件、图未覆盖的文档/配置，或需要确认尚未同步的最新编辑时，
+- 只有在处理未索引文件、图未覆盖的文档/配置，或新鲜度警告点名了已变更文件时，
   才直接使用原始 `rg`/文件读取。
 - 对于流程问题，保持查询精确：当用户提供端点符号和关键桥接名称时，把它们包含进去。
 - 对重载名称或常见名称，使用带类型/文件提示的 `node <symbol>` 或
