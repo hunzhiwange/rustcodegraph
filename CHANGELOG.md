@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 
+## [2.0.3] - 2026-11-28
+
+### Fixes
+
+- Publish Cargo packages with the generated language parsers needed to build RustCodeGraph from crates.io.
+
 ## [2.0.2] - 2026-11-28
 
 ### Fixes
@@ -289,3 +295,4 @@
 [2.0.0]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.0
 [2.0.1]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.1
 [2.0.2]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.2
+[2.0.3]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.3
