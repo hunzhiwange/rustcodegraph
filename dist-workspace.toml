@@ -32,4 +32,5 @@ hosting = "github"
 install-updater = false
 
 [dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
 aarch64-pc-windows-msvc = "windows-2022"

@@ -12,7 +12,11 @@ on:
     inputs:
       source_run_id:
         description: "Original tag-push Release run ID whose artifacts should be published without rebuilding"
-        required: true
+        required: false
+        type: string
+      release_tag:
+        description: "Existing unpublished tag to rebuild with the current release workflow"
+        required: false
         type: string
   pull_request:
   push:
@@ -24,52 +28,77 @@ jobs:
     runs-on: ubuntu-22.04
     outputs:
       val: ${{ steps.recover.outputs.manifest || steps.plan.outputs.manifest }}
-      tag: ${{ steps.recover.outputs.tag || (!github.event.pull_request && github.ref_name || '') }}
-      tag-flag: ${{ github.event_name != 'workflow_dispatch' && !github.event.pull_request && format('--tag={0}', github.ref_name) || '' }}
+      tag: ${{ steps.recover.outputs.tag || steps.target.outputs.tag }}
+      tag-flag: ${{ steps.target.outputs.tag && format('--tag={0}', steps.target.outputs.tag) || '' }}
       publishing: ${{ !github.event.pull_request }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      - name: Select release tag
+        id: target
+        shell: bash
+        env:
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          RELEASE_TAG: ${{ inputs.release_tag || (github.event_name == 'push' && github.ref_name) || '' }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ -n "$SOURCE_RUN_ID" && -n "$RELEASE_TAG" || -z "$SOURCE_RUN_ID" && -z "$RELEASE_TAG" ]]; then
+              echo "Provide exactly one of source_run_id and release_tag." >&2
+              exit 1
+            fi
+          fi
+          if [[ -n "$RELEASE_TAG" ]]; then
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Expected a version tag such as v2.0.1." >&2
+              exit 1
+            fi
+            echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v6
         with:
+          ref: ${{ steps.target.outputs.tag && format('refs/tags/{0}', steps.target.outputs.tag) || github.sha }}
           persist-credentials: false
-          submodules: ${{ github.event_name != 'workflow_dispatch' }}
+          submodules: ${{ !inputs.source_run_id }}
       - uses: ./.github/actions/prepare-grammars
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        if: ${{ !inputs.source_run_id }}
       - name: Install dist
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        if: ${{ !inputs.source_run_id }}
         shell: bash
         run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.30.1/cargo-dist-installer.sh | sh
       - name: Cache dist
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        if: ${{ !inputs.source_run_id }}
         uses: actions/upload-artifact@v6
         with:
           name: cargo-dist-cache
           path: ~/.cargo/bin/dist
       - id: plan
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        if: ${{ !inputs.source_run_id }}
+        env:
+          RELEASE_TAG: ${{ steps.target.outputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            make release-check-version TAG="${{ github.ref_name }}"
+          if [ -n "$RELEASE_TAG" ]; then
+            make release-check-version TAG="$RELEASE_TAG"
+            dist host --steps=create --tag="$RELEASE_TAG" --output-format=json > plan-dist-manifest.json
+          else
+            dist plan --output-format=json > plan-dist-manifest.json
           fi
-          dist ${{ (!github.event.pull_request && format('host --steps=create --tag={0}', github.ref_name)) || 'plan' }} --output-format=json > plan-dist-manifest.json
           echo "dist ran successfully"
           cat plan-dist-manifest.json
           echo "manifest=$(jq -c "." plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
       - name: Upload dist-manifest.json
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        if: ${{ !inputs.source_run_id }}
         uses: actions/upload-artifact@v6
         with:
           name: artifacts-plan-dist-manifest
           path: plan-dist-manifest.json
 
       - name: Validate recovery source
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ inputs.source_run_id != '' }}
         env:
           SOURCE_RUN_ID: ${{ inputs.source_run_id }}
         run: python3 .github/scripts/recover-release.py validate-run
       - name: Download original release artifacts
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ inputs.source_run_id != '' }}
         uses: actions/download-artifact@v7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -79,10 +108,10 @@ jobs:
           merge-multiple: true
       - name: Restore original release plan
         id: recover
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ inputs.source_run_id != '' }}
         run: python3 .github/scripts/recover-release.py restore-plan
       - name: Make original artifacts available to publish jobs
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ inputs.source_run_id != '' }}
         uses: actions/upload-artifact@v6
         with:
           name: artifacts-recovery
@@ -93,11 +122,12 @@ jobs:
     name: build-local-artifacts (${{ join(matrix.targets, ', ') }})
     needs:
       - plan
-    if: ${{ github.event_name != 'workflow_dispatch' && fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include != null && (needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload') }}
+    if: ${{ !inputs.source_run_id && fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include != null && (needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
-    runs-on: ${{ matrix.runner }}
+    # Rebuilding an older tag can produce the retired default from cargo-dist.
+    runs-on: ${{ matrix.runner == 'macos-14' && 'macos-15' || matrix.runner }}
     container: ${{ matrix.container && matrix.container.image || null }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -107,6 +137,7 @@ jobs:
         run: git config --global core.longpaths true
       - uses: actions/checkout@v6
         with:
+          ref: ${{ needs.plan.outputs.tag && format('refs/tags/{0}', needs.plan.outputs.tag) || github.sha }}
           persist-credentials: false
           submodules: true
       - uses: ./.github/actions/prepare-grammars
@@ -149,7 +180,7 @@ jobs:
             ${{ env.BUILD_MANIFEST_NAME }}
 
   build-global-artifacts:
-    if: ${{ github.event_name != 'workflow_dispatch' }}
+    if: ${{ !inputs.source_run_id }}
     needs:
       - plan
       - build-local-artifacts
@@ -160,6 +191,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ needs.plan.outputs.tag && format('refs/tags/{0}', needs.plan.outputs.tag) || github.sha }}
           persist-credentials: false
           submodules: true
       - uses: ./.github/actions/prepare-grammars
@@ -206,27 +238,28 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ !inputs.source_run_id && format('refs/tags/{0}', needs.plan.outputs.tag) || github.sha }}
           persist-credentials: false
-          submodules: ${{ github.event_name != 'workflow_dispatch' }}
+          submodules: ${{ !inputs.source_run_id }}
       - uses: ./.github/actions/prepare-grammars
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        if: ${{ !inputs.source_run_id }}
       - name: Install cached dist
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        if: ${{ !inputs.source_run_id }}
         uses: actions/download-artifact@v7
         with:
           name: cargo-dist-cache
           path: ~/.cargo/bin/
       - run: chmod +x ~/.cargo/bin/dist
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        if: ${{ !inputs.source_run_id }}
       - name: Fetch artifacts
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        if: ${{ !inputs.source_run_id }}
         uses: actions/download-artifact@v7
         with:
           pattern: artifacts-*
           path: target/distrib/
           merge-multiple: true
       - id: host
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        if: ${{ !inputs.source_run_id }}
         shell: bash
         run: |
           dist host ${{ needs.plan.outputs.tag-flag }} --steps=upload --steps=release --output-format=json > dist-manifest.json
@@ -234,7 +267,7 @@ jobs:
           cat dist-manifest.json
           echo "manifest=$(jq -c "." dist-manifest.json)" >> "$GITHUB_OUTPUT"
       - name: Upload dist-manifest.json
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        if: ${{ !inputs.source_run_id }}
         uses: actions/upload-artifact@v6
         with:
           name: artifacts-dist-manifest
@@ -248,14 +281,14 @@ jobs:
       - name: Cleanup
         run: rm -f artifacts/*-dist-manifest.json
       - name: Install Rust non-interactively if not already installed
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        if: ${{ !inputs.source_run_id }}
         run: |
           if ! command -v cargo > /dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
       - name: Extract release notes from CHANGELOG
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+        if: ${{ !inputs.source_run_id }}
         env:
           RELEASE_TAG: "${{ needs.plan.outputs.tag }}"
         run: |
@@ -264,7 +297,7 @@ jobs:
           cargo run --quiet --bin rustcodegraph -- extract-release-notes "$VERSION" > "$RUNNER_TEMP/notes.txt"
       - name: Restore release announcement without compiling
         id: recover
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ inputs.source_run_id != '' }}
         env:
           PLAN: ${{ needs.plan.outputs.val }}
         run: |
