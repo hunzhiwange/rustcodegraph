@@ -126,8 +126,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
-    # Rebuilding an older tag can produce the retired default from cargo-dist.
-    runs-on: ${{ matrix.runner == 'macos-14' && 'macos-15' || matrix.runner }}
+    # Cross-compile the Intel binary on Apple Silicon, including when rebuilding older tags.
+    runs-on: ${{ contains(join(matrix.targets, ','), 'apple-darwin') && 'macos-15' || matrix.runner }}
     container: ${{ matrix.container && matrix.container.image || null }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -159,10 +159,41 @@ jobs:
       - name: Install dependencies
         run: |
           ${{ matrix.packages_install }}
+      - name: Configure macOS deployment target
+        if: ${{ contains(join(matrix.targets, ','), 'apple-darwin') }}
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+      - name: Install Intel Rust target
+        if: ${{ contains(matrix.targets, 'x86_64-apple-darwin') }}
+        run: rustup target add x86_64-apple-darwin
       - name: Build artifacts
         run: |
           dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
           echo "dist ran successfully"
+      - name: Verify packaged macOS binaries
+        if: ${{ contains(join(matrix.targets, ','), 'apple-darwin') }}
+        shell: bash
+        env:
+          RELEASE_TARGETS: ${{ join(matrix.targets, ' ') }}
+        run: |
+          set -euo pipefail
+          binary="$(mktemp)"
+          trap 'unlink "$binary"' EXIT
+          for target in $RELEASE_TARGETS; do
+            case "$target" in
+              aarch64-apple-darwin) arch=arm64 ;;
+              x86_64-apple-darwin) arch=x86_64 ;;
+              *) continue ;;
+            esac
+            tar -xOf "target/distrib/rustcodegraph-$target.tar.xz" "$target/rustcodegraph" > "$binary"
+            /usr/bin/lipo "$binary" -verify_arch "$arch"
+            build_version="$(xcrun vtool -show-build "$binary")"
+            printf '%s\n' "$build_version"
+            if ! awk -v minimum="$MACOSX_DEPLOYMENT_TARGET" '$1 == "minos" && $2 == minimum { found = 1 } END { exit !found }' <<<"$build_version"; then
+              echo "$target does not declare macOS $MACOSX_DEPLOYMENT_TARGET as its minimum version." >&2
+              exit 1
+            fi
+          done
       - id: cargo-dist
         name: Post-build
         shell: bash
