@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 
+## [2.0.4] - 2026-12-03
+
+### Fixes
+
+- MCP tools now start and respond faster in Git projects with large ignored build directories.
+
 ## [2.0.3] - 2026-11-28
 
 ### Fixes
@@ -296,3 +302,4 @@
 [2.0.1]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.1
 [2.0.2]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.2
 [2.0.3]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.3
+[2.0.4]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.4

@@ -125,12 +125,12 @@ fn read_gitignore_patterns(content: &str) -> Vec<String> {
 }
 
 fn list_ignored_dirs(repo_dir: &Path) -> Vec<String> {
-    // `git status --ignored` 可以发现被外层 .gitignore 隐藏的嵌入式仓库，
-    // 这类目录不会出现在 ls-files 里，但用户仍可能希望单独索引其源码。
+    // Git can report a directly ignored directory without walking its contents.
+    // Keep its path so embedded repositories can still be indexed independently.
     let output = Command::new("git")
         .arg("-C")
         .arg(repo_dir)
-        .args(["status", "--ignored", "--porcelain=v1", "-z"])
+        .args(["status", "--ignored=matching", "--porcelain=v1", "-z"])
         .output();
     let Ok(output) = output else {
         return Vec::new();
