@@ -113,6 +113,7 @@ pub(super) fn get_git_changed_files(root_dir: impl AsRef<Path>) -> Option<GitCha
         return None;
     }
     let output = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(root_dir)
         .args(["status", "--porcelain=v1", "-z"])

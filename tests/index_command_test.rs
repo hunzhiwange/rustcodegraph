@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustcodegraph::CodeGraph;
 
@@ -41,6 +41,7 @@ fn run_codegraph_raw(args: &[&str], cwd: &Path) -> Output {
         .args(args)
         .current_dir(cwd)
         .env("RUSTCODEGRAPH_NO_DAEMON", "1")
+        .env("GIT_OPTIONAL_LOCKS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -107,6 +108,37 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn index_and_sync_do_not_refresh_the_git_index() {
+    let temp_dir = TempDir::new("codegraph-git-index-");
+    for args in [&["init", "-q"][..], &["add", "a.ts"][..]] {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(temp_dir.path())
+            .output()
+            .expect("Git should run");
+        assert!(output.status.success(), "{output:?}");
+    }
+    run_codegraph(&["init"], temp_dir.path());
+
+    // A timestamp-only change makes ordinary `git status` write refreshed stat data.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(temp_dir.path().join("a.ts"))
+        .and_then(|file| file.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000)))
+        .expect("tracked fixture timestamp should be changed");
+    let git_index = temp_dir.path().join(".git/index");
+    let original = fs::read(&git_index).expect("Git index should exist");
+
+    for command in ["index", "sync"] {
+        run_codegraph(&[command], temp_dir.path());
+        assert!(
+            fs::read(&git_index).expect("Git index should still exist") == original,
+            "rustcodegraph {command} refreshed the Git index"
+        );
     }
 }
 

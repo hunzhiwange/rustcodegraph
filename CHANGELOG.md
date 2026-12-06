@@ -3,6 +3,13 @@
 ## [Unreleased]
 
 
+## [2.0.5] - 2026-12-07
+
+### Fixes
+
+- Indexing and syncing skip Git's optional index lock to avoid conflicts with concurrent Git commands.
+- MCP tools start and respond faster in Git projects with large ignored build directories.
+
 ## [2.0.4] - 2026-12-03
 
 ### Fixes
@@ -303,3 +310,4 @@
 [2.0.2]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.2
 [2.0.3]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.3
 [2.0.4]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.4
+[2.0.5]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.5

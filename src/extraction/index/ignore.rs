@@ -128,6 +128,7 @@ fn list_ignored_dirs(repo_dir: &Path) -> Vec<String> {
     // Git can report a directly ignored directory without walking its contents.
     // Keep its path so embedded repositories can still be indexed independently.
     let output = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0") // Skip writing Git's refreshed stat cache.
         .arg("-C")
         .arg(repo_dir)
         .args(["status", "--ignored=matching", "--porcelain=v1", "-z"])
