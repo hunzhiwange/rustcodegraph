@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [2.0.6] - 2026-12-07
+
 ### Fixes
 
 - `rustcodegraph upgrade` now follows symlinked launchers on macOS and reports the installed version from any working directory.
@@ -314,3 +317,4 @@
 [2.0.3]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.3
 [2.0.4]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.4
 [2.0.5]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.5
+[2.0.6]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.6
