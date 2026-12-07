@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixes
+
+- Make parallel C and C++ header discovery tests reliable on macOS by isolating their temporary projects.
 
 ## [2.0.6] - 2026-12-07
 

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustcodegraph::resolution::import_resolver::clear_cpp_include_dir_cache;
@@ -162,12 +163,16 @@ pub(crate) struct TempProject {
 
 impl TempProject {
     pub(crate) fn new(prefix: &str) -> Self {
+        // Parallel tests can observe the same clock tick for a shared prefix.
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system time should be after Unix epoch")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&root).unwrap_or_else(|err| {
+        let root =
+            std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{id}", std::process::id()));
+        fs::create_dir(&root).unwrap_or_else(|err| {
             panic!("failed to create temp project {}: {err}", root.display())
         });
         Self { root }
