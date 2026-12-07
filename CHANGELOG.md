@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [2.0.7] - 2026-12-07
+
 ### Fixes
 
 - Make parallel C and C++ header discovery tests reliable on macOS by isolating their temporary projects.
@@ -321,3 +324,4 @@
 [2.0.4]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.4
 [2.0.5]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.5
 [2.0.6]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.6
+[2.0.7]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.7
