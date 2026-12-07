@@ -262,6 +262,63 @@ mod detect_install_method {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn cli_upgrades_a_bundle_from_its_symlinked_launcher() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    let fixture = TempDir::new("cg-upgrade-launcher");
+    let install_dir = fixture.path().canonicalize().unwrap().join("install");
+    let bundle = install_dir.join("versions/local-build");
+    let executable = bundle.join("bin/rustcodegraph");
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_rustcodegraph"), &executable).unwrap();
+    fs::write(
+        bundle.join("package.json"),
+        format!(
+            r#"{{"name":"rustcodegraph","version":"{}"}}"#,
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .unwrap();
+
+    let launch_dir = fixture.path().join("bin");
+    fs::create_dir(&launch_dir).unwrap();
+    let launcher = launch_dir.join("rustcodegraph");
+    symlink(executable, &launcher).unwrap();
+    // Record the installer arguments without downloading or installing anything.
+    fs::write(launch_dir.join("curl"), "").unwrap();
+    let installer_shell = launch_dir.join("sh");
+    fs::write(
+        &installer_shell,
+        "#!/bin/sh\nprintf 'install-dir=%s\\n' \"$RUSTCODEGRAPH_INSTALL_DIR\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(installer_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let project = fixture.path().join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("package.json"), r#"{"version":"9.8.7"}"#).unwrap();
+    let output = Command::new("rustcodegraph")
+        .args(["upgrade", "99.0.0"])
+        .current_dir(project)
+        .env_remove("CARGO_MANIFEST_DIR")
+        .env_remove("RUSTCODEGRAPH_INSTALL_DIR")
+        .env("PATH", launch_dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains(concat!("current v", env!("CARGO_PKG_VERSION"))),
+        "{stdout}"
+    );
+    assert!(stdout.contains(&format!("install-dir={}", install_dir.display())));
+}
+
 mod derive_install_dir {
     use super::*;
 

@@ -88,7 +88,7 @@ pub(crate) fn command_upgrade(args: &[String]) -> Result<(), String> {
             force: has_flag(args, "-f", "--force"),
         },
         upgrade::UpgradeDeps {
-            current_version: code_graph_package_version().to_owned(),
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
             method,
             resolve_latest: Box::new(upgrade::resolve_latest_version),
             run: Box::new(upgrade::default_run),
@@ -107,9 +107,12 @@ pub(crate) fn command_upgrade(args: &[String]) -> Result<(), String> {
 }
 
 fn current_exe_string() -> Result<String, String> {
-    std::env::current_exe()
-        .map(|path| path.display().to_string())
-        .map_err(|err| format!("failed to resolve current executable: {err}"))
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("failed to resolve current executable: {err}"))?;
+    // macOS can return the launcher symlink. The bundle layout is at its target.
+    #[cfg(unix)]
+    let exe = exe.canonicalize().unwrap_or(exe);
+    Ok(exe.display().to_string())
 }
 
 fn current_platform() -> &'static str {
