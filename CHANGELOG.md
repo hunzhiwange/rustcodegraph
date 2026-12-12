@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [2.0.8] - 2026-12-12
+
 ### New Features
 
 - Follow the current step, item counts, and elapsed time during `rustcodegraph init -i`, `index`, `sync`, and each `watch` sync through final database cleanup.
@@ -334,3 +337,4 @@
 [2.0.5]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.5
 [2.0.6]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.6
 [2.0.7]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.7
+[2.0.8]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.8
