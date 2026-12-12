@@ -214,6 +214,16 @@ pub trait FrameworkResolver: Send + Sync {
         FrameworkExtractionResult::default()
     }
 
+    /// 框架引用已有声明时，使用本次抽取的真实节点 ID，兼容原生和 fallback 解析。
+    fn extract_with_nodes(
+        &self,
+        file_path: &str,
+        content: &str,
+        _nodes: &[Node],
+    ) -> FrameworkExtractionResult {
+        self.extract(file_path, content)
+    }
+
     fn post_extract(&self, _context: &mut dyn ResolutionContext) -> Vec<Node> {
         Vec::new()
     }

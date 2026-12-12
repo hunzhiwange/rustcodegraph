@@ -28,7 +28,7 @@ pub(super) fn append_facade_framework_extraction(
         {
             continue;
         }
-        let mut result = resolver.extract(file_path, source);
+        let mut result = resolver.extract_with_nodes(file_path, source, nodes);
         for node in result.nodes.drain(..) {
             if seen_nodes.insert(node.id.clone()) {
                 // 框架节点也挂在 file 节点下，保证文件视图和 context 构建能稳定找到它们。

@@ -521,6 +521,98 @@ mod.api:
 mod drupal_resolver_extract_hook_detection {
     use super::*;
 
+    #[test]
+    fn ordinary_php_filename_prefix_is_not_a_hook() {
+        let result = DRUPAL_RESOLVER.extract(
+            "wp-admin/export.php",
+            "<?php\nfunction export_add_js() {}\n",
+        );
+        assert!(result.references.is_empty());
+    }
+
+    #[test]
+    fn hook_docblock_only_applies_to_the_adjacent_function() {
+        let source = "<?php\n/** Implements hook_example(). */\nclass Example {}\n/** Helper. */\nfunction example_helper() {}\n";
+        assert!(
+            DRUPAL_RESOLVER
+                .extract("example.php", source)
+                .references
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn hook_without_an_indexed_declaration_has_no_reference() {
+        let source = "<?php\n/*\nfunction example_help() {}\n*/\n";
+        let result = DRUPAL_RESOLVER.extract_with_nodes("example.module", source, &[]);
+        assert!(result.references.is_empty());
+    }
+
+    #[test]
+    fn wordpress_export_indexes_and_syncs_without_a_drupal_hook() {
+        before_all_init_grammars();
+        let project = TempProject::new("cg-wordpress-export");
+        let path = "wp-admin/export.php";
+        let source = "<?php\nfunction export_add_js() { ?>\n<script></script>\n<?php }\nadd_action('admin_head', 'export_add_js');\n";
+        project.write(path, source);
+        let mut cg = CodeGraph::init_sync(project.path()).unwrap();
+        let result = cg.index_all(IndexOptions::default());
+        assert!(result.success, "{:?}", result.errors);
+        assert!(!cg.get_nodes_by_name("export_add_js").is_empty());
+
+        project.write(path, &source.replace("export_add_js", "export_updated_js"));
+        let sync = cg.sync(IndexOptions::default());
+        assert_eq!(sync.files_modified, 1);
+        assert!(!cg.get_nodes_by_name("export_updated_js").is_empty());
+        assert!(cg.get_nodes_by_name("export_add_js").is_empty());
+        cg.close();
+    }
+
+    #[test]
+    fn hook_references_use_indexed_functions_for_native_and_fallback_php() {
+        before_all_init_grammars();
+        let project = TempProject::new("cg-drupal-hooks");
+        project.write(
+            "example.module",
+            "<?php\nfunction example_views_data() {}\n",
+        );
+        project.write(
+            "helpers.php",
+            "<?php\n/**\n * Implements hook_form_alter().\n */\nfunction custom_alter() {}\n",
+        );
+        project.write(
+            "large.install",
+            &format!(
+                "<?php\n{}function large_schema() {{}}\n",
+                "\n".repeat(5_001)
+            ),
+        );
+        project.write(
+            "hooks.php",
+            "<?php\nfunction hook_views_data() {}\nfunction hook_form_alter() {}\nfunction hook_schema() {}\n",
+        );
+        let mut cg = CodeGraph::init_sync(project.path()).unwrap();
+        let result = cg.index_all(IndexOptions::default());
+        assert!(result.success, "{:?}", result.errors);
+        for (source, target) in [
+            ("example_views_data", "hook_views_data"),
+            ("custom_alter", "hook_form_alter"),
+            ("large_schema", "hook_schema"),
+        ] {
+            let targets = cg.get_nodes_by_name(target);
+            assert!(
+                cg.get_nodes_by_name(source).iter().any(|node| {
+                    cg.get_outgoing_edges(&node.id).iter().any(|edge| {
+                        edge.kind == rustcodegraph::types::EdgeKind::References
+                            && targets.iter().any(|t| t.id == edge.target)
+                    })
+                }),
+                "missing {source} -> {target}"
+            );
+        }
+        cg.close();
+    }
+
     // it('detects hook implementation via docblock (Strategy A)')
     #[test]
     fn detects_hook_implementation_via_docblock_strategy_a() {

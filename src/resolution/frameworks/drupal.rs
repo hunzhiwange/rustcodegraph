@@ -3,14 +3,17 @@
 //! Drupal 的控制流大量来自 YAML routing 和 hook 命名约定。这里把 route handler、
 //! FQCN controller 引用和 `hook_*` 实现补成可解析引用。
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use regex::Regex;
 
+use crate::extraction::tree_sitter_helpers::generate_node_id;
 use crate::resolution::types::{
     FrameworkExtractionResult, FrameworkResolver, ResolutionContext, ResolvedRef, UnresolvedRef,
-    make_node, make_reference,
+    line_for_byte, make_node, make_reference,
 };
-use crate::types::{Language, NodeKind, ReferenceKind};
-use crate::utils::line_number_at_byte;
+use crate::types::{Language, Node, NodeKind, ReferenceKind};
 
 const HOOK_FILE_EXTENSIONS: &[&str] = &[".module", ".install", ".theme", ".inc"];
 
@@ -98,14 +101,35 @@ impl FrameworkResolver for DrupalResolver {
     }
 
     fn extract(&self, file_path: &str, content: &str) -> FrameworkExtractionResult {
-        if file_path.ends_with(".routing.yml") {
-            return extract_drupal_routes(file_path, content);
-        }
-        if is_drupal_hook_file(file_path) || file_path.ends_with(".php") {
-            return extract_drupal_hooks(file_path, content);
-        }
-        FrameworkExtractionResult::default()
+        extract_drupal(file_path, content, None)
     }
+
+    fn extract_with_nodes(
+        &self,
+        file_path: &str,
+        content: &str,
+        nodes: &[Node],
+    ) -> FrameworkExtractionResult {
+        extract_drupal(file_path, content, Some(nodes))
+    }
+}
+
+fn extract_drupal(
+    file_path: &str,
+    content: &str,
+    nodes: Option<&[Node]>,
+) -> FrameworkExtractionResult {
+    if file_path.ends_with(".routing.yml") {
+        return extract_drupal_routes(file_path, content);
+    }
+    // 普通 PHP 文件也常用文件名作函数前缀，例如 WordPress 的 export_add_js。
+    // 只有 Drupal hook 文件允许按前缀推断，其他 PHP 文件要求显式声明。
+    if is_drupal_hook_file(file_path)
+        || (file_path.ends_with(".php") && content.contains("Implements"))
+    {
+        return extract_drupal_hooks(file_path, content, nodes);
+    }
+    FrameworkExtractionResult::default()
 }
 
 fn extract_drupal_routes(file_path: &str, content: &str) -> FrameworkExtractionResult {
@@ -201,69 +225,70 @@ fn extract_drupal_routes(file_path: &str, content: &str) -> FrameworkExtractionR
     result
 }
 
-fn extract_drupal_hooks(file_path: &str, content: &str) -> FrameworkExtractionResult {
-    // 先识别 docblock `Implements hook_x()`，再用模块名前缀约定兜底。
-    let mut result = FrameworkExtractionResult::default();
-    let func_re = Regex::new(r"(?m)^function\s+(\w+)\s*\(").unwrap();
-    let mut functions = Vec::<(String, u64)>::new();
-    for caps in func_re.captures_iter(content) {
-        let whole = caps.get(0).unwrap();
-        functions.push((
-            caps.get(1).unwrap().as_str().to_string(),
-            line_for_byte(content, whole.start()),
-        ));
-    }
-
-    let doc_re = Regex::new(r"(?s)/\*\*.*?(?:@|\*\s+)Implements\s+(hook_\w+)\s*\(\).*?\*/\s*\n(?:\s*\n)*function\s+(\w+)\s*\(").unwrap();
-    let mut matched = Vec::new();
-    for caps in doc_re.captures_iter(content) {
-        let hook = caps.get(1).unwrap().as_str();
-        let func = caps.get(2).unwrap().as_str();
-        emit_hook_ref(file_path, hook, func, &functions, &mut result);
-        matched.push(func.to_string());
-    }
-
-    if let Some(module_name) = module_name_from_path(file_path) {
-        let prefix = format!("{module_name}_");
-        for (func_name, _) in &functions {
-            if matched.iter().any(|matched| matched == func_name) || !func_name.starts_with(&prefix)
-            {
-                continue;
-            }
-            let suffix = &func_name[prefix.len()..];
-            if suffix.is_empty() {
-                continue;
-            }
-            emit_hook_ref(
-                file_path,
-                &format!("hook_{suffix}"),
-                func_name,
-                &functions,
-                &mut result,
-            );
-        }
-    }
-    result
-}
-
-fn emit_hook_ref(
+fn extract_drupal_hooks(
     file_path: &str,
-    hook_name: &str,
-    func_name: &str,
-    functions: &[(String, u64)],
-    result: &mut FrameworkExtractionResult,
-) {
-    if let Some((_, line)) = functions.iter().find(|(name, _)| name == func_name) {
+    content: &str,
+    nodes: Option<&[Node]>,
+) -> FrameworkExtractionResult {
+    static FUNCTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^function\s+(\w+)\s*\(").unwrap());
+    let mut result = FrameworkExtractionResult::default();
+    let prefix = module_name_from_path(file_path)
+        .filter(|_| is_drupal_hook_file(file_path))
+        .map(|name| format!("{name}_"));
+    // fallback 节点在前，若同一个声明也有原生节点则优先使用原生 ID。
+    let functions = nodes.map(|nodes| {
+        nodes
+            .iter()
+            .filter(|node| node.kind == NodeKind::Function && node.file_path == file_path)
+            .map(|node| ((node.name.as_str(), node.start_line), node.id.as_str()))
+            .collect::<HashMap<_, _>>()
+    });
+    for caps in FUNCTION.captures_iter(content) {
+        let start = caps.get(0).unwrap().start();
+        let name = caps.get(1).unwrap().as_str();
+        let hook = if let Some(hook) = documented_hook(&content[..start]) {
+            hook.to_owned()
+        } else if let Some(suffix) = prefix.as_ref().and_then(|p| name.strip_prefix(p))
+            && !suffix.is_empty()
+        {
+            format!("hook_{suffix}")
+        } else {
+            continue;
+        };
+        let line = line_for_byte(content, start);
+        let source = if let Some(functions) = &functions {
+            // 正则也可能匹配注释或字符串中的示例，只有实际声明才能作为引用源。
+            let Some(id) = functions.get(&(name, line)) else {
+                continue;
+            };
+            (*id).to_owned()
+        } else {
+            generate_node_id(file_path, NodeKind::Function, name, line as usize)
+        };
         result.references.push(make_reference(
-            format!("{file_path}::function:{func_name}:{line}"),
-            hook_name,
+            source,
+            hook,
             ReferenceKind::References,
-            *line,
+            line,
             0,
             file_path,
             Language::Php,
         ));
     }
+    result
+}
+
+fn documented_hook(before_function: &str) -> Option<&str> {
+    static IMPLEMENTS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:@|\*\s+)Implements\s+(hook_\w+)\s*\(\)").unwrap());
+    // 只检查紧邻声明的 docblock，避免把前一个声明的 hook 传给普通函数。
+    let before_end = before_function.trim_end().strip_suffix("*/")?;
+    let (_, doc) = before_end.rsplit_once("/*")?;
+    if !doc.starts_with('*') {
+        return None;
+    }
+    Some(IMPLEMENTS.captures(doc)?.get(1)?.as_str())
 }
 
 fn yaml_value(line: &str, key: &str) -> Option<String> {
@@ -322,8 +347,4 @@ fn looks_like_controller_ref(name: &str) -> bool {
         || name
             .rsplit_once(':')
             .is_some_and(|(left, right)| !left.is_empty() && !right.is_empty())
-}
-
-fn line_for_byte(content: &str, offset: usize) -> u64 {
-    line_number_at_byte(content, offset)
 }
