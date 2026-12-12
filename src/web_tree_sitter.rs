@@ -249,7 +249,7 @@ impl Parser {
         // old_tree 透传给 native parser，保留增量解析能力；随后转换成兼容节点树。
         let native_old_tree = old_tree.and_then(|tree| tree.native.as_ref());
         let native_tree = parser.parse(source, native_old_tree)?;
-        let root_node = syntax_node_from_native(&native_tree.root_node(), source, None);
+        let root_node = syntax_node_from_native(native_tree.root_node(), source);
         Some(Tree {
             native: Some(native_tree),
             language,
@@ -459,67 +459,89 @@ fn syntax_node_stub_from_native(
     }
 }
 
-fn syntax_node_from_native(
-    node: &tree_sitter::Node,
-    source: &str,
-    parent: Option<Arc<SyntaxNode>>,
-) -> SyntaxNode {
-    let mut converted = syntax_node_stub_from_native(node, source, parent);
-    let parent_stub = Arc::new(syntax_node_stub_from_native(
-        node,
-        source,
-        converted.parent.clone(),
-    ));
+// Keep unfinished parents on the heap. Deeply nested templates can have
+// thousands of elements even when their source is only a few kilobytes.
+struct ConversionFrame<'tree> {
+    native: tree_sitter::Node<'tree>,
+    stub: Arc<SyntaxNode>,
+    children: Vec<SyntaxNode>,
+    named_children: Vec<SyntaxNode>,
+    fields: HashMap<String, FieldTarget>,
+}
 
-    let child_count = node.child_count();
-    let mut children = Vec::with_capacity(child_count);
-    let mut named_children = Vec::with_capacity(node.named_child_count());
-    let mut field_names = HashMap::new();
-    let mut named_positions_by_id = HashMap::new();
-
-    // 深度转换 children/named_children，同时把 field name 映射到对应 child 索引。
-    for index in 0..child_count {
-        let Ok(native_index) = u32::try_from(index) else {
-            break;
-        };
-        let Some(native_child) = node.child(native_index) else {
-            continue;
-        };
-        let mut child = syntax_node_from_native(&native_child, source, Some(parent_stub.clone()));
-        if let Some(prev) = native_child.prev_named_sibling() {
-            child.previous_named_sibling = Some(Arc::new(syntax_node_stub_from_native(
-                &prev,
-                source,
-                Some(parent_stub.clone()),
-            )));
+impl<'tree> ConversionFrame<'tree> {
+    fn new(native: tree_sitter::Node<'tree>, stub: SyntaxNode) -> Self {
+        Self {
+            native,
+            stub: Arc::new(stub),
+            children: Vec::with_capacity(native.child_count()),
+            named_children: Vec::with_capacity(native.named_child_count()),
+            fields: HashMap::new(),
         }
-        if let Some(next) = native_child.next_named_sibling() {
-            child.next_named_sibling = Some(Arc::new(syntax_node_stub_from_native(
-                &next,
-                source,
-                Some(parent_stub.clone()),
-            )));
-        }
-        if native_child.is_named() {
-            named_positions_by_id.insert(native_child.id(), named_children.len());
-            named_children.push(child.clone());
-        }
-        if let Some(field_name) = node.field_name_for_child(index as u32) {
-            // 字段查找优先保持 web-tree-sitter 行为：命名 child 能命中 namedChildren 位置。
-            let target = named_positions_by_id
-                .get(&native_child.id())
-                .copied()
-                .map(FieldTarget::NamedChild)
-                .unwrap_or(FieldTarget::Child(children.len()));
-            field_names.insert(field_name.to_owned(), target);
-        }
-        children.push(child);
     }
 
-    converted.children = NodeList::from(children);
-    converted.named_children = NodeList::from(named_children);
-    converted.field_names = field_names;
-    converted
+    fn push(&mut self, mut child: SyntaxNode, source: &str) {
+        // We already know the parent and the child's named position. Native
+        // sibling lookups would search from the root for every single node.
+        let sibling = |index: usize| {
+            let node = self.native.named_child(index as u32)?;
+            Some(Arc::new(syntax_node_stub_from_native(
+                &node,
+                source,
+                Some(self.stub.clone()),
+            )))
+        };
+        let named = self.named_children.len();
+        child.previous_named_sibling = named.checked_sub(1).and_then(sibling);
+        child.next_named_sibling = sibling(named + usize::from(child.is_named));
+        let target = if child.is_named {
+            self.named_children.push(child.clone());
+            FieldTarget::NamedChild(named)
+        } else {
+            FieldTarget::Child(self.children.len())
+        };
+        if let Some(field) = self.native.field_name_for_child(self.children.len() as u32) {
+            self.fields.insert(field.to_owned(), target);
+        }
+        self.children.push(child);
+    }
+
+    fn finish(self) -> SyntaxNode {
+        SyntaxNode {
+            children: self.children.into(),
+            named_children: self.named_children.into(),
+            field_names: self.fields,
+            ..Arc::unwrap_or_clone(self.stub)
+        }
+    }
+}
+
+fn syntax_node_from_native(root: tree_sitter::Node, source: &str) -> SyntaxNode {
+    let mut native = root;
+    let mut parent = None;
+    let mut stack = Vec::new();
+    loop {
+        let mut node = syntax_node_stub_from_native(&native, source, parent);
+        if let Some(first) = native.child(0) {
+            let frame = ConversionFrame::new(native, node);
+            parent = Some(frame.stub.clone());
+            stack.push(frame);
+            native = first;
+            continue;
+        }
+        loop {
+            let Some(frame) = stack.last_mut() else {
+                return node;
+            };
+            frame.push(node, source);
+            if let Some(next) = frame.native.child(frame.children.len() as u32) {
+                parent = Some(frame.stub.clone());
+                native = next;
+                break;
+            }
+            node = stack.pop().unwrap().finish();
+        }
+    }
 }
 
 #[derive(Debug, Default)]

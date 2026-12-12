@@ -101,8 +101,15 @@ fn component_name(ctx: &dyn ExtractorContext) -> String {
         .to_owned()
 }
 
-fn declaration(
-    node: &SyntaxNode,
+enum Step<'a> {
+    Visit(&'a SyntaxNode),
+    Children(&'a [SyntaxNode]),
+    PopScope,
+}
+
+fn declaration<'a>(
+    node: &'a SyntaxNode,
+    pending: &mut Vec<Step<'a>>,
     ctx: &mut dyn ExtractorContext,
     kind: NodeKind,
     name: &str,
@@ -135,14 +142,39 @@ fn declaration(
                 }
             }
         }
-        for child in &node.named_children {
-            walk(child, ctx);
-        }
-        ctx.pop_scope();
+        pending.push(Step::PopScope);
+        pending.push(Step::Children(&node.named_children));
     }
 }
 
 fn walk(node: &SyntaxNode, ctx: &mut dyn ExtractorContext) {
+    // Resume each sibling list after its current child, including the scope
+    // boundaries of tag-based components that span multiple siblings.
+    let mut pending = vec![Step::Visit(node)];
+    while let Some(step) = pending.pop() {
+        match step {
+            Step::Visit(node) => visit(node, ctx, &mut pending),
+            Step::PopScope => ctx.pop_scope(),
+            Step::Children([]) => {}
+            Step::Children([child, rest @ ..]) => {
+                if child.node_type() == "cf_component_open_tag" {
+                    let count = rest
+                        .iter()
+                        .position(|n| n.node_type() == "cf_component_close_tag")
+                        .map_or(rest.len(), |i| i + 1);
+                    let (members, remaining) = rest.split_at(count);
+                    pending.push(Step::Children(remaining));
+                    component(child, members, ctx, &mut pending);
+                } else {
+                    pending.push(Step::Children(rest));
+                    pending.push(Step::Visit(child));
+                }
+            }
+        }
+    }
+}
+
+fn visit<'a>(node: &'a SyntaxNode, ctx: &mut dyn ExtractorContext, pending: &mut Vec<Step<'a>>) {
     match node.node_type() {
         "comment" | "cf_comment" | "ERROR" | "string" | "quoted_cf_attribute_value" => return,
         "new_expression" => {
@@ -232,7 +264,7 @@ fn walk(node: &SyntaxNode, ctx: &mut dyn ExtractorContext) {
         }
         "component" => {
             let name = component_name(ctx);
-            declaration(node, ctx, NodeKind::Class, &name, true);
+            declaration(node, pending, ctx, NodeKind::Class, &name, true);
             return;
         }
         "function_declaration" | "cf_function_tag" => {
@@ -261,6 +293,7 @@ fn walk(node: &SyntaxNode, ctx: &mut dyn ExtractorContext) {
                     .is_some_and(|n| n.kind == NodeKind::Class);
                 declaration(
                     node,
+                    pending,
                     ctx,
                     if method {
                         NodeKind::Method
@@ -287,43 +320,38 @@ fn walk(node: &SyntaxNode, ctx: &mut dyn ExtractorContext) {
         }
         _ => {}
     }
-    let children = &node.named_children;
-    let mut i = 0;
-    while i < children.len() {
-        let child = &children[i];
-        if child.node_type() == "cf_component_open_tag" {
-            let end = (i + 1..children.len())
-                .find(|j| children[*j].node_type() == "cf_component_close_tag")
-                .unwrap_or(children.len().saturating_sub(1));
-            let mut extent = child.clone();
-            extent.end_position = children[end].end_position;
-            extent.end_index = children[end].end_index;
-            let name = attribute(child, "name").unwrap_or_else(|| component_name(ctx));
-            if let Some(created) = ctx.create_node(
-                NodeKind::Class,
-                &name,
-                &extent,
-                NodeExtra {
-                    is_exported: Some(true),
-                    ..Default::default()
-                },
-            ) {
-                ctx.push_scope(created.id);
-                if let Some(name) = attribute(child, "extends")
-                    && component_path(&name)
-                {
-                    add_ref(child, &name, ReferenceKind::Extends, ctx);
-                }
-                for member in &children[i + 1..=end] {
-                    walk(member, ctx);
-                }
-                ctx.pop_scope();
-            }
-            i = end + 1;
-        } else {
-            walk(child, ctx);
-            i += 1;
+    pending.push(Step::Children(&node.named_children));
+}
+
+fn component<'a>(
+    child: &SyntaxNode,
+    members: &'a [SyntaxNode],
+    ctx: &mut dyn ExtractorContext,
+    pending: &mut Vec<Step<'a>>,
+) {
+    let mut extent = child.clone();
+    if let Some(end) = members.last() {
+        extent.end_position = end.end_position;
+        extent.end_index = end.end_index;
+    }
+    let name = attribute(child, "name").unwrap_or_else(|| component_name(ctx));
+    if let Some(created) = ctx.create_node(
+        NodeKind::Class,
+        &name,
+        &extent,
+        NodeExtra {
+            is_exported: Some(true),
+            ..Default::default()
+        },
+    ) {
+        ctx.push_scope(created.id);
+        if let Some(name) = attribute(child, "extends")
+            && component_path(&name)
+        {
+            add_ref(child, &name, ReferenceKind::Extends, ctx);
         }
+        pending.push(Step::PopScope);
+        pending.push(Step::Children(members));
     }
 }
 
