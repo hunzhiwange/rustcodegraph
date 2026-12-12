@@ -5,7 +5,10 @@
 
 use super::*;
 
-pub(super) fn resolve_facade_property_type_edges(nodes: &[Node]) -> Vec<Edge> {
+pub(super) fn resolve_facade_property_type_edges(
+    nodes: &[Node],
+    progress: &mut IndexProgressCallback<'_>,
+) -> Vec<Edge> {
     let type_targets = nodes
         .iter()
         .filter(|node| {
@@ -27,7 +30,14 @@ pub(super) fn resolve_facade_property_type_edges(nodes: &[Node]) -> Vec<Edge> {
 
     let mut seen = HashSet::new();
     let mut edges = Vec::new();
-    for node in nodes.iter().filter(|node| {
+    for node in with_progress(
+        nodes.iter(),
+        progress,
+        "Resolving references",
+        "Property types",
+        256,
+    )
+    .filter(|node| {
         matches!(node.kind, NodeKind::Property | NodeKind::Field)
             && node
                 .signature

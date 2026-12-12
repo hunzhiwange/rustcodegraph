@@ -5,8 +5,41 @@
 
 use super::*;
 
-pub(super) fn index_facade_database(project_root: &Path, started: Instant) -> IndexResult {
-    index_facade_database_inner(project_root, started, None, None)
+pub(super) fn report_step(
+    progress: &mut IndexProgressCallback<'_>,
+    phase: &str,
+    step: &str,
+    current: usize,
+    total: usize,
+) {
+    if let Some(callback) = progress {
+        callback(IndexProgress {
+            phase: phase.into(),
+            step: Some(step.into()),
+            current,
+            total,
+            current_file: None,
+        });
+    }
+}
+
+// Report completed items when the loop asks for its next item, including after
+// continue and on exhaustion. Avoid allocating an event for every database row.
+pub(super) fn with_progress<'a, I: ExactSizeIterator + 'a>(
+    mut items: I,
+    progress: &'a mut IndexProgressCallback<'_>,
+    phase: &'static str,
+    step: &'static str,
+    interval: usize,
+) -> impl Iterator<Item = I::Item> + 'a {
+    let total = items.len();
+    std::iter::from_fn(move || {
+        let done = total - items.len();
+        if total > 0 && (done == total || done % interval == 0) {
+            report_step(progress, phase, step, done, total);
+        }
+        items.next()
+    })
 }
 
 pub(super) fn index_facade_changed_files(
@@ -175,6 +208,13 @@ pub(super) fn index_facade_database_inner(
     selected_paths: Option<HashSet<String>>,
     mut progress: IndexProgressCallback<'_>,
 ) -> IndexResult {
+    report_step(
+        &mut progress,
+        "Scanning files",
+        "Preparing index database",
+        0,
+        0,
+    );
     let conn = match ensure_facade_database(project_root) {
         Ok(conn) => conn,
         Err(err) => return index_failure(err, started),
@@ -184,6 +224,13 @@ pub(super) fn index_facade_database_inner(
         Ok(conn) => conn,
         Err(err) => return index_failure(format!("failed to defer WAL: {err}"), started),
     };
+    report_step(
+        &mut progress,
+        "Scanning files",
+        "Finding source files",
+        0,
+        0,
+    );
     let mut files = existing_source_files(project_root);
     if let Some(selected_paths) = selected_paths.as_ref() {
         files.retain(|path| selected_paths.contains(path));
@@ -205,6 +252,13 @@ pub(super) fn index_facade_database_inner(
     );
     // Keep source/result buffering bounded while allowing idle workers to pass a slow file.
     for (batch_index, batch) in files.chunks(32).enumerate() {
+        emit_index_progress(
+            &mut progress,
+            "Parsing code",
+            batch_index * 32,
+            total_files,
+            None,
+        );
         let prepared = crate::extraction::parse_worker::schedule_parses(
             batch,
             parse_memory_budget,
@@ -443,22 +497,40 @@ pub(super) fn index_facade_database_inner(
         files_indexed,
         nodes.len()
     ));
-    emit_index_progress(&mut progress, "Resolving references", 0, 0, None);
-    dedupe_facade_nodes(&mut nodes);
-    let mut edges = resolve_facade_edges_rich(&nodes, pending_edges, &direct_edges);
+    const RESOLVE: &str = "Resolving references";
+    dedupe_facade_nodes(&mut nodes, &mut progress);
+    let mut edges = resolve_facade_edges_rich(&nodes, pending_edges, &direct_edges, &mut progress);
     edges.append(&mut direct_edges);
     crate::utils::debug_rss("inner:after resolve_facade_edges_rich");
     // 这些补充边都依赖全项目节点集合，必须等所有文件抽取完成后再统一运行。
-    edges.extend(resolve_facade_property_type_edges(&nodes));
-    edges.extend(resolve_facade_value_ref_edges(&sources, &nodes));
-    filter_facade_shadowed_value_ref_edges(&sources, &nodes, &mut edges);
-    edges.extend(resolve_facade_python_include_edges(&sources, &nodes));
-    edges.extend(resolve_facade_test_file_edges(&sources, &nodes));
-    dedupe_facade_edges(&mut edges);
-    dedupe_facade_edges_by_node_names(&mut edges, &nodes);
+    report_step(&mut progress, RESOLVE, "Property types", 0, 0);
+    edges.extend(resolve_facade_property_type_edges(&nodes, &mut progress));
+    report_step(&mut progress, RESOLVE, "Value references", 0, 0);
+    edges.extend(resolve_facade_value_ref_edges(
+        &sources,
+        &nodes,
+        &mut progress,
+    ));
+    report_step(&mut progress, RESOLVE, "Filtering shadowed names", 0, 0);
+    filter_facade_shadowed_value_ref_edges(&sources, &nodes, &mut edges, &mut progress);
+    report_step(&mut progress, RESOLVE, "Python includes", 0, 0);
+    edges.extend(resolve_facade_python_include_edges(
+        &sources,
+        &nodes,
+        &mut progress,
+    ));
+    report_step(&mut progress, RESOLVE, "Test links", 0, 0);
+    edges.extend(resolve_facade_test_file_edges(
+        &sources,
+        &nodes,
+        &mut progress,
+    ));
+    dedupe_facade_edges(&mut edges, &mut progress);
+    dedupe_facade_edges_by_node_names(&mut edges, &nodes, &mut progress);
     crate::utils::debug_rss("inner:after cross-file edges + dedupe");
 
-    emit_index_progress(&mut progress, "Writing database", 0, 0, None);
+    const WRITE: &str = "Writing database";
+    report_step(&mut progress, WRITE, "Starting transaction", 0, 0);
     let tx = match conn.transaction() {
         Ok(tx) => tx,
         Err(err) => {
@@ -466,19 +538,26 @@ pub(super) fn index_facade_database_inner(
         }
     };
     if full_rebuild {
-        if let Err(err) = tx.execute_batch(
-            r#"
-            DELETE FROM unresolved_refs;
-            DELETE FROM edges;
-            DELETE FROM nodes;
-            DELETE FROM files;
-            "#,
-        ) {
-            return index_failure(format!("failed to clear existing index: {err}"), started);
+        for (step, sql) in [
+            ("Clearing references", "DELETE FROM unresolved_refs"),
+            ("Clearing edges", "DELETE FROM edges"),
+            ("Clearing nodes", "DELETE FROM nodes"),
+            ("Clearing files", "DELETE FROM files"),
+        ] {
+            report_step(&mut progress, WRITE, step, 0, 0);
+            if let Err(err) = tx.execute_batch(sql) {
+                return index_failure(format!("failed to clear existing index: {err}"), started);
+            }
         }
     } else if let Some(selected_paths) = selected_paths.as_ref() {
         // 增量模式清理与文件相连的边，避免被删除或重命名的节点继续影响图遍历结果。
-        for path in selected_paths {
+        for path in with_progress(
+            selected_paths.iter(),
+            &mut progress,
+            WRITE,
+            "Clearing changed files",
+            1,
+        ) {
             if let Err(err) = tx.execute(
                 "DELETE FROM unresolved_refs WHERE file_path = ?",
                 params![path],
@@ -524,7 +603,7 @@ pub(super) fn index_facade_database_inner(
             }
         };
 
-        for file in &file_records {
+        for file in with_progress(file_records.iter(), &mut progress, WRITE, "Files", 64) {
             if let Err(err) = stmt.execute(params![
                 file.path,
                 file.content_hash,
@@ -559,7 +638,7 @@ pub(super) fn index_facade_database_inner(
             }
         };
 
-        for node in &nodes {
+        for node in with_progress(nodes.iter(), &mut progress, WRITE, "Nodes", 256) {
             if let Err(err) = stmt.execute(params![
                 node.id,
                 kind_key(node.kind),
@@ -601,7 +680,7 @@ pub(super) fn index_facade_database_inner(
             }
         };
 
-        for edge in &edges {
+        for edge in with_progress(edges.iter(), &mut progress, WRITE, "Edges", 256) {
             if let Err(err) = stmt.execute(params![
                 edge.source,
                 edge.target,
@@ -639,7 +718,13 @@ pub(super) fn index_facade_database_inner(
             }
         };
 
-        for reference in &unresolved_refs {
+        for reference in with_progress(
+            unresolved_refs.iter(),
+            &mut progress,
+            WRITE,
+            "Pending references",
+            256,
+        ) {
             if let Err(err) = stmt.execute(params![
                 reference.from_node_id,
                 reference.reference_name,
@@ -665,6 +750,7 @@ pub(super) fn index_facade_database_inner(
         }
     }
 
+    report_step(&mut progress, WRITE, "Committing transaction", 0, 0);
     if let Err(err) = tx.commit() {
         return index_failure(
             format!("failed to commit index transaction: {err}"),
@@ -672,9 +758,13 @@ pub(super) fn index_facade_database_inner(
         );
     }
 
-    conn.fold();
+    if !full_rebuild {
+        report_step(&mut progress, WRITE, "Checkpointing WAL", 0, 0);
+        conn.fold();
+    }
 
     if files_indexed > 0 {
+        report_step(&mut progress, WRITE, "Saving index version", 0, 0);
         let conn = match open_facade_database(project_root) {
             Ok(conn) => conn,
             Err(err) => return index_failure(err, started),
@@ -705,14 +795,20 @@ pub(super) fn index_facade_database_inner(
             .as_ref()
             .is_some_and(|paths| !paths.is_empty())
     {
-        emit_index_progress(&mut progress, "Synthesizing graph", 0, 0, None);
         // resolver 和动态边合成在事务提交后运行，因为它们需要查询刚写入的完整索引。
         // full_rebuild 时全量 load 节点；增量同步走按需 DB 查询，避免单文件改动吃满内存。
-        resolve_facade_reference_queue(project_root, full_rebuild)
+        resolve_facade_reference_queue(project_root, full_rebuild, &mut progress)
     } else {
         0
     };
     crate::utils::debug_rss("inner:after resolve queue (DONE)");
+    report_step(
+        &mut progress,
+        "Finalizing index",
+        "Releasing index buffers",
+        0,
+        0,
+    );
     IndexResult {
         success: true,
         files_indexed,

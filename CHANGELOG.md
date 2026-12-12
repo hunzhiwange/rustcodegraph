@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### New Features
+
+- Follow the current step, item counts, and elapsed time during `rustcodegraph init -i`, `index`, `sync`, and each `watch` sync through final database cleanup.
+
+### Fixes
+
+- WordPress and Drupal projects no longer fail to index with a foreign key error when processing PHP functions.
+- Indexing repositories with deeply nested CFML templates no longer crashes with a stack overflow.
+- Indexing no longer stalls for minutes while checking function references in minified JavaScript.
 
 ## [2.0.7] - 2026-12-07
 

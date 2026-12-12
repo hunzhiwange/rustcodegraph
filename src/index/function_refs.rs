@@ -207,8 +207,7 @@ pub(super) fn collect_call_arg_fn_ref_names(
             cursor = open + 1;
             continue;
         };
-        let callee = facade_callee_before_paren(&code[..open]);
-        if callee.as_deref().is_some_and(is_call_keyword) {
+        if facade_callee_before_paren(&code[..open]).is_some_and(is_call_keyword) {
             cursor = close + 1;
             continue;
         }

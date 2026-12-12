@@ -93,6 +93,7 @@ pub fn command_specs() -> Vec<CliCommandSpec> {
             description: "Watch project files and auto-sync the index on changes",
             options: vec![
                 opt("-p, --path <path>", "Project path", None),
+                opt("-q, --quiet", "Suppress progress output", None),
                 opt(
                     "--debounce-ms <number>",
                     "Delay before auto-sync after a file change",

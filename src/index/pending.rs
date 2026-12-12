@@ -65,14 +65,34 @@ pub(super) fn edge_kind_from_reference_kind(kind: ReferenceKind) -> EdgeKind {
     }
 }
 
-pub(super) fn dedupe_facade_nodes(nodes: &mut Vec<Node>) {
-    let mut seen = HashSet::new();
-    nodes.retain(|node| seen.insert(node.id.clone()));
+fn retain_with_progress<T>(
+    items: &mut Vec<T>,
+    progress: &mut IndexProgressCallback<'_>,
+    step: &str,
+    mut keep: impl FnMut(&T) -> bool,
+) {
+    let total = items.len();
+    let mut done = 0;
+    items.retain(|item| {
+        if done % 256 == 0 {
+            report_step(progress, "Resolving references", step, done, total);
+        }
+        done += 1;
+        keep(item)
+    });
+    report_step(progress, "Resolving references", step, done, total);
 }
 
-pub(super) fn dedupe_facade_edges(edges: &mut Vec<Edge>) {
+pub(super) fn dedupe_facade_nodes(nodes: &mut Vec<Node>, progress: &mut IndexProgressCallback<'_>) {
     let mut seen = HashSet::new();
-    edges.retain(|edge| {
+    retain_with_progress(nodes, progress, "Deduplicating symbols", |node| {
+        seen.insert(node.id.clone())
+    });
+}
+
+pub(super) fn dedupe_facade_edges(edges: &mut Vec<Edge>, progress: &mut IndexProgressCallback<'_>) {
+    let mut seen = HashSet::new();
+    retain_with_progress(edges, progress, "Deduplicating edges", |edge| {
         // calls 边忽略 metadata 去重，因为不同抽取路径可能给同一调用附带不同但不影响遍历的元数据。
         let metadata = if edge.kind == EdgeKind::Calls {
             String::new()
@@ -89,7 +109,11 @@ pub(super) fn dedupe_facade_edges(edges: &mut Vec<Edge>) {
     });
 }
 
-pub(super) fn dedupe_facade_edges_by_node_names(edges: &mut Vec<Edge>, nodes: &[Node]) {
+pub(super) fn dedupe_facade_edges_by_node_names(
+    edges: &mut Vec<Edge>,
+    nodes: &[Node],
+    progress: &mut IndexProgressCallback<'_>,
+) {
     // 原生和 fallback 可能生成不同 id 但指向同一源码符号；按节点名称语义再做一轮去重。
     let by_id = nodes
         .iter()
@@ -97,7 +121,13 @@ pub(super) fn dedupe_facade_edges_by_node_names(edges: &mut Vec<Edge>, nodes: &[
         .collect::<HashMap<_, _>>();
     let mut seen = HashMap::new();
     let mut deduped = Vec::new();
-    for edge in std::mem::take(edges) {
+    for edge in with_progress(
+        std::mem::take(edges).into_iter(),
+        progress,
+        "Resolving references",
+        "Merging named edges",
+        256,
+    ) {
         let key = facade_edge_name_dedupe_key(&edge, &by_id);
         if let Some(index) = seen.get(&key).copied() {
             if facade_prefer_named_duplicate_edge(&edge, &deduped[index], &by_id) {

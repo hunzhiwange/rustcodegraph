@@ -243,6 +243,89 @@ mod codegraph_index_full_re_index_keeps_the_graph_populated_874 {
     }
 
     #[test]
+    fn full_index_reports_intermediate_counts_before_finishing_each_step() {
+        let dir = TempDir::new("codegraph-index-batches-");
+        let source = (0..300)
+            .map(|i| format!("export function caller{i}() {{ return hello({i}); }}\n"))
+            .collect::<String>();
+        fs::write(dir.path().join("calls.ts"), source).unwrap();
+        run_codegraph(&["init"], dir.path());
+        let mut graph = CodeGraph::open_sync(dir.path()).unwrap();
+        let mut events = Vec::new();
+        let result = graph.index_all_with_progress(Default::default(), |event| events.push(event));
+        graph.close();
+        assert!(result.success);
+        for step in [
+            "Deduplicating symbols",
+            "Building lookup tables",
+            "Matching symbols",
+            "Deduplicating edges",
+            "Merging named edges",
+            "Nodes",
+            "Edges",
+        ] {
+            let counts = events
+                .iter()
+                .filter(|e| e.step.as_deref() == Some(step))
+                .map(|e| (e.current, e.total))
+                .collect::<Vec<_>>();
+            assert!(counts.len() >= 3, "{step}: {counts:?}");
+            let total = counts[0].1;
+            assert_eq!(counts[0].0, 0);
+            assert!(
+                counts
+                    .windows(2)
+                    .all(|pair| pair[0].0 < pair[1].0 && pair[1].1 == total)
+            );
+            assert_eq!(counts.last(), Some(&(total, total)));
+        }
+        let passes = events
+            .iter()
+            .skip_while(|e| e.step.as_deref() != Some("ArkTS state"))
+            .take_while(|e| e.total > 0)
+            .collect::<Vec<_>>();
+        assert!(passes.len() > 2);
+        let total = passes.len() - 1;
+        for (done, event) in passes.iter().enumerate() {
+            assert_eq!(event.phase, "Synthesizing graph");
+            assert_eq!((event.current, event.total), (done, total));
+        }
+        assert_eq!(passes[total].step.as_deref(), Some("Dynamic dispatch"));
+    }
+
+    #[test]
+    fn full_index_reports_steps_and_counts_on_stderr() {
+        let dir = TempDir::new("codegraph-index-progress-");
+        for args in [&["init", "-i"][..], &["index"]] {
+            let output = run_codegraph_raw(args, dir.path());
+            assert!(output.status.success(), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            for text in [
+                "Parsing code",
+                "Resolving references  Test links  2/2  100%",
+                "Writing database  Files  2/2  100%",
+                "Committing transaction",
+                "Synthesizing graph  HTTP routes",
+                "Synthesizing graph  Dynamic dispatch",
+                "Synthesizing graph  Finalizing dynamic edges",
+                "Finalizing index  Deduplicating stored edges",
+                "Finalizing index  Releasing index buffers",
+                "Finalizing index  Closing database",
+            ] {
+                assert!(stderr.contains(text), "{stderr}");
+            }
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("Writing database"));
+            let mut quiet_args = args.to_vec();
+            quiet_args.push("-q");
+            let quiet = run_codegraph_raw(&quiet_args, dir.path());
+            assert!(
+                quiet.status.success() && quiet.stderr.is_empty(),
+                "{quiet:?}"
+            );
+        }
+    }
+
+    #[test]
     fn sync_progress_reports_incremental_work_and_quiet_suppresses_it() {
         let temp_dir = TempDir::new("codegraph-sync-progress-");
         run_codegraph(&["init", "-i"], temp_dir.path());
@@ -258,7 +341,23 @@ mod codegraph_index_full_re_index_keeps_the_graph_populated_874 {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("Scanning changes"), "{stderr}");
         assert!(stderr.contains("Parsing code"), "{stderr}");
-        assert!(stderr.contains("Writing database"), "{stderr}");
+        assert!(
+            stderr.contains("Clearing changed files  1/1  100%"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("Resolving references  Value references"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("Writing database  Nodes  0/"), "{stderr}");
+        assert!(
+            stderr.contains("Synthesizing graph  Gin middleware"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("Finalizing index  Deduplicating stored edges"),
+            "{stderr}"
+        );
 
         fs::write(
             temp_dir.path().join("progress.rs"),

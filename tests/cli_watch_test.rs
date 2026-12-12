@@ -71,8 +71,13 @@ impl WatchChild {
     }
 
     fn spawn_with_debounce(path: &Path, debounce_ms: u64) -> Self {
+        Self::spawn_with_options(path, debounce_ms, &[])
+    }
+
+    fn spawn_with_options(path: &Path, debounce_ms: u64, options: &[&str]) -> Self {
         let mut child = Command::new(BIN)
             .arg("watch")
+            .args(options)
             .arg("--debounce-ms")
             .arg(debounce_ms.to_string())
             .arg("-p")
@@ -140,6 +145,22 @@ impl WatchChild {
         );
     }
 
+    fn wait_for_progress(&self, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = String::new();
+        while let Ok(line) = self
+            .stderr_lines
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if line.contains(needle) {
+                return;
+            }
+            seen.push_str(&line);
+            seen.push('\n');
+        }
+        panic!("missing progress {needle} in {seen}");
+    }
+
     fn drain_stderr(&self) -> String {
         let mut out = String::new();
         while let Ok(line) = self.stderr_lines.try_recv() {
@@ -197,6 +218,9 @@ fn watch_cli_auto_syncs_new_files_until_interrupted() {
 
     assert!(startup.contains("Synced 0 changed file(s)"), "{startup}");
     assert!(startup.contains("Watching"), "{startup}");
+    watch.wait_for_progress("Scanning changes");
+    watch.wait_for_progress("Finalizing index  Closing database");
+    watch.wait_for_progress("Starting watcher");
 
     fs::write(
         fixture.path().join("added.ts"),
@@ -208,6 +232,16 @@ fn watch_cli_auto_syncs_new_files_until_interrupted() {
     assert!(output.contains("1 added"), "{output}");
     assert!(output.contains("0 modified"), "{output}");
     assert!(output.contains("0 removed"), "{output}");
+    for phase in [
+        "Scanning changes",
+        "Parsing code",
+        "Resolving references",
+        "Writing database",
+        "Synthesizing graph",
+        "Finalizing index  Closing database",
+    ] {
+        watch.wait_for_progress(phase);
+    }
 
     wait_for(
         || {
@@ -224,6 +258,16 @@ fn watch_cli_auto_syncs_new_files_until_interrupted() {
         },
         10_000,
     );
+}
+
+#[test]
+fn quiet_watch_suppresses_progress_on_startup_and_later_batches() {
+    let fixture = Fixture::new();
+    let mut watch = WatchChild::spawn_with_options(fixture.path(), 100, &["--quiet"]);
+    watch.wait_for_stdout("Press Ctrl-C to stop.", 10_000);
+    fs::write(fixture.path().join("quiet.ts"), "export const quiet = 1;\n").unwrap();
+    watch.wait_for_stdout("Synced 1 changed file(s)", 10_000);
+    assert_eq!(watch.drain_stderr(), "");
 }
 
 #[test]
@@ -259,6 +303,9 @@ fn watch_cli_auto_syncs_removed_directories_until_interrupted() {
     assert!(output.contains("0 added"), "{output}");
     assert!(output.contains("0 modified"), "{output}");
     assert!(output.contains("1 removed"), "{output}");
+    watch.wait_for_progress("Clearing changed files");
+    watch.wait_for_progress("Synthesizing graph");
+    watch.wait_for_progress("Finalizing index  Closing database");
 
     wait_for(
         || {

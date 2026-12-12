@@ -109,13 +109,24 @@ impl<'db> ReferenceResolver<'db> {
     }
 
     pub fn resolve_chained_calls_via_conformance(&mut self) -> usize {
+        self.resolve_chained_calls_via_conformance_with_progress(|_, _| {})
+    }
+
+    pub(crate) fn resolve_chained_calls_via_conformance_with_progress(
+        &mut self,
+        mut report: impl FnMut(usize, usize),
+    ) -> usize {
         let deferred = std::mem::take(&mut self.deferred_chain_refs);
         if deferred.is_empty() {
             return 0;
         }
         self.clear_caches();
         let mut resolved = Vec::new();
-        for reference in deferred {
+        let total = deferred.len();
+        for (done, reference) in deferred.into_iter().enumerate() {
+            if done % 64 == 0 {
+                report(done, total);
+            }
             // 链式调用需要先写入普通 extends/implements/returns 边，再借这些边
             // 反推 `factory().method` 的接收者类型，因此放在主解析之后第二遍做。
             let chain_match = if scoped_chain_language(reference.language) {
@@ -127,6 +138,7 @@ impl<'db> ReferenceResolver<'db> {
                 resolved.push(result);
             }
         }
+        report(total, total);
         if resolved.is_empty() {
             return 0;
         }

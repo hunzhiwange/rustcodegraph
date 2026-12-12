@@ -7,9 +7,21 @@ use super::*;
 
 impl CodeGraph {
     pub fn index_all(&mut self, _options: IndexOptions) -> IndexResult {
+        self.index_all_inner(None)
+    }
+
+    pub fn index_all_with_progress(
+        &mut self,
+        _options: IndexOptions,
+        mut on_progress: impl FnMut(IndexProgress),
+    ) -> IndexResult {
+        self.index_all_inner(Some(&mut on_progress))
+    }
+
+    fn index_all_inner(&mut self, progress: IndexProgressCallback<'_>) -> IndexResult {
         self.indexing = true;
         let started = Instant::now();
-        let result = index_facade_database(&self.project_root, started);
+        let result = index_facade_database_inner(&self.project_root, started, None, progress);
         if result.success && result.files_indexed > 0 {
             // 版本戳用于 `is_index_stale` 判断：只有实际写入文件后才更新，避免空项目误报新索引。
             self.index_build_info = IndexBuildInfo {

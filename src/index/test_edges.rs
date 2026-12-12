@@ -7,6 +7,7 @@ use super::*;
 pub(super) fn resolve_facade_test_file_edges(
     sources: &[(String, String)],
     nodes: &[Node],
+    progress: &mut IndexProgressCallback<'_>,
 ) -> Vec<Edge> {
     let callables = nodes
         .iter()
@@ -31,7 +32,13 @@ pub(super) fn resolve_facade_test_file_edges(
 
     let mut seen = HashSet::new();
     let mut edges = Vec::new();
-    for (file_path, source) in sources {
+    for (file_path, source) in with_progress(
+        sources.iter(),
+        progress,
+        "Resolving references",
+        "Test links",
+        16,
+    ) {
         if !facade_is_test_file(file_path) || callable_files.contains(file_path.as_str()) {
             continue;
         }

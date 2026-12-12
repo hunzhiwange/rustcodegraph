@@ -59,13 +59,24 @@ impl<'db> ReferenceResolver<'db> {
     }
 
     pub fn resolve_deferred_this_member_refs(&mut self) -> usize {
+        self.resolve_deferred_this_member_refs_with_progress(|_, _| {})
+    }
+
+    pub(crate) fn resolve_deferred_this_member_refs_with_progress(
+        &mut self,
+        mut report: impl FnMut(usize, usize),
+    ) -> usize {
         let deferred = std::mem::take(&mut self.deferred_this_member_refs);
         if deferred.is_empty() {
             return 0;
         }
         self.clear_caches();
         let mut resolved = Vec::new();
-        for reference in deferred {
+        let total = deferred.len();
+        for (done, reference) in deferred.into_iter().enumerate() {
+            if done % 64 == 0 {
+                report(done, total);
+            }
             let Some(member) = reference
                 .reference_name
                 .strip_prefix("this.")
@@ -187,6 +198,7 @@ impl<'db> ReferenceResolver<'db> {
                 });
             }
         }
+        report(total, total);
         if resolved.is_empty() {
             return 0;
         }

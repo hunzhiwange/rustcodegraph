@@ -7,6 +7,7 @@ use super::*;
 pub(super) fn resolve_facade_value_ref_edges(
     sources: &[(String, String)],
     nodes: &[Node],
+    progress: &mut IndexProgressCallback<'_>,
 ) -> Vec<Edge> {
     if std::env::var("RUSTCODEGRAPH_VALUE_REFS").ok().as_deref() == Some("0") {
         // 该启发式可通过环境变量关闭，便于评估误连或控制图规模。
@@ -23,7 +24,13 @@ pub(super) fn resolve_facade_value_ref_edges(
 
     let mut edges = Vec::new();
     let mut seen_edges = HashSet::new();
-    for (file_path, source) in sources {
+    for (file_path, source) in with_progress(
+        sources.iter(),
+        progress,
+        "Resolving references",
+        "Value references",
+        16,
+    ) {
         let Some(file_nodes) = nodes_by_file.get(file_path.as_str()) else {
             continue;
         };
@@ -147,6 +154,7 @@ pub(super) fn filter_facade_shadowed_value_ref_edges(
     sources: &[(String, String)],
     nodes: &[Node],
     edges: &mut Vec<Edge>,
+    progress: &mut IndexProgressCallback<'_>,
 ) {
     // 在所有补边合并后再过滤一遍，覆盖其他解析路径生成的 valueRef 边。
     let nodes_by_id = nodes
@@ -160,14 +168,19 @@ pub(super) fn filter_facade_shadowed_value_ref_edges(
             .or_default()
             .push(node);
     }
-    let shadowed_by_file = sources
-        .iter()
-        .filter_map(|(file_path, source)| {
-            let file_nodes = nodes_by_file.get(file_path.as_str())?;
-            let shadowed = facade_shadowed_value_names(file_nodes, source);
-            (!shadowed.is_empty()).then_some((file_path.as_str(), shadowed))
-        })
-        .collect::<HashMap<_, _>>();
+    let shadowed_by_file = with_progress(
+        sources.iter(),
+        progress,
+        "Resolving references",
+        "Filtering shadowed names",
+        16,
+    )
+    .filter_map(|(file_path, source)| {
+        let file_nodes = nodes_by_file.get(file_path.as_str())?;
+        let shadowed = facade_shadowed_value_names(file_nodes, source);
+        (!shadowed.is_empty()).then_some((file_path.as_str(), shadowed))
+    })
+    .collect::<HashMap<_, _>>();
 
     edges.retain(|edge| {
         if !facade_edge_is_value_ref(edge) {
@@ -242,6 +255,7 @@ pub(super) fn facade_edge_is_value_ref(edge: &Edge) -> bool {
 pub(super) fn resolve_facade_python_include_edges(
     sources: &[(String, String)],
     nodes: &[Node],
+    progress: &mut IndexProgressCallback<'_>,
 ) -> Vec<Edge> {
     // Django/Flask URL include 字符串是文件依赖而不是普通 symbol 引用，直接连 file imports 边。
     let file_nodes = nodes
@@ -251,7 +265,13 @@ pub(super) fn resolve_facade_python_include_edges(
         .collect::<HashMap<_, _>>();
     let mut edges = Vec::new();
     let mut seen = HashSet::new();
-    for (file_path, source) in sources {
+    for (file_path, source) in with_progress(
+        sources.iter(),
+        progress,
+        "Resolving references",
+        "Python includes",
+        64,
+    ) {
         if !file_path.ends_with(".py") || !source.contains("include(") {
             continue;
         }

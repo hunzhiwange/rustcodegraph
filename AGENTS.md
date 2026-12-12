@@ -258,6 +258,7 @@ cargo run --bin rustcodegraph -- prepare-release <X.Y.Z>
 
 ## 仓库规则
 
+- **所有新增或修改的 CLI 索引、同步步骤都要报告进度**，覆盖 `init -i`、`index`、`sync`、`watch` 启动及每批自动同步，直到数据库关闭。耗时操作开始前通过共享进度回调报告阶段和当前步骤，已知总量的循环分批报告实际完成数及总数，未知总量时由终端持续显示动画和耗时。进度只写 stderr，遵守 `-q` / `--quiet`，不干扰 MCP 和机器可读输出。新增步骤要补进度测试。
 - `0.7.x` 这条线仍处于多代理推广阶段。任何对 `src/installer/` 的改动，尤其是 `targets/`，都必须附带对应测试覆盖和 CHANGELOG 条目，因为安装器回归会悄无声息地影响所有新安装。
 - 当你修改 MCP 工具的行为，或修改代理应该如何使用它们时，先改 `src/mcp/server_instructions.rs`。仓库里提交的 `.cursor/rules/rustcodegraph.mdc` 是 dogfooding 配置；如果你在这个仓库里用 Cursor，也一并更新它，但它不会随产品发布。
 - RustCodeGraph 提供的是 **代码上下文**，不是产品需求说明。做新功能时，要向用户确认 UX、边界情况和验收标准，图本身不会告诉你这些。

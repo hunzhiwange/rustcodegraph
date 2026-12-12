@@ -113,8 +113,12 @@ pub(super) fn facade_expr_is_explicit_fn_ref(expr: &str) -> bool {
         || trimmed.contains("::")
 }
 
-pub(super) fn facade_callee_before_paren(before: &str) -> Option<String> {
-    identifier_tokens(before).into_iter().last()
+pub(super) fn facade_callee_before_paren(before: &str) -> Option<&str> {
+    // Minified files can put thousands of calls on one line. Tokenizing the
+    // entire prefix for every opening parenthesis makes this scan quadratic.
+    before
+        .rsplit(|ch| !is_identifier_char(ch))
+        .find(|token| !token.is_empty())
 }
 
 pub(super) fn quoted_string_content(input: &str) -> Option<String> {
@@ -264,5 +268,23 @@ pub(super) fn facade_contains_edge(source: &str, target: &str, line_number: u64)
         line: Some(line_number),
         column: Some(0),
         provenance: None,
+    }
+}
+
+#[test]
+fn callee_lookup_preserves_the_last_identifier_before_a_call() {
+    for prefix in [
+        "",
+        " () ",
+        "if ",
+        "foo(); obj.$call_2 ",
+        "a?.b?.",
+        "λ(x) => fn!",
+    ] {
+        assert_eq!(
+            facade_callee_before_paren(prefix),
+            identifier_tokens(prefix).last().map(String::as_str),
+            "{prefix:?}"
+        );
     }
 }

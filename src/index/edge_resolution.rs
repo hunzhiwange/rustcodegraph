@@ -6,13 +6,20 @@ pub(super) fn resolve_facade_edges_rich(
     nodes: &[Node],
     pending_edges: Vec<RichFacadePendingEdge>,
     existing_edges: &[Edge],
+    progress: &mut IndexProgressCallback<'_>,
 ) -> Vec<Edge> {
     let mut by_name: HashMap<&str, Vec<&Node>> = HashMap::new();
     let mut by_id: HashMap<&str, &Node> = HashMap::new();
     // Keep each bucket in source order so equal-score tie breaking is unchanged.
     let mut by_qualified: HashMap<&str, Vec<&Node>> = HashMap::new();
     let mut by_relaxed: HashMap<String, Vec<&Node>> = HashMap::new();
-    for node in nodes {
+    for node in with_progress(
+        nodes.iter(),
+        progress,
+        "Resolving references",
+        "Building lookup tables",
+        256,
+    ) {
         by_name.entry(&node.name).or_default().push(node);
         by_id.insert(&node.id, node);
         by_relaxed
@@ -25,11 +32,18 @@ pub(super) fn resolve_facade_edges_rich(
             .push(node);
     }
     // 函数引用解析会用到类型层级，先合并已有边和本轮 pending 里的继承信息。
+    report_step(progress, "Resolving references", "Type hierarchy", 0, 0);
     let supertypes = facade_supertype_edges(nodes, &pending_edges, existing_edges, &by_name);
 
     let mut seen = HashSet::new();
     let mut edges = Vec::new();
-    for pending in pending_edges {
+    for pending in with_progress(
+        pending_edges.into_iter(),
+        progress,
+        "Resolving references",
+        "Matching symbols",
+        128,
+    ) {
         if facade_pending_is_fn_ref(&pending) {
             let Some(edge) = resolve_facade_fn_ref(&pending, &by_name, &by_id, &supertypes) else {
                 continue;

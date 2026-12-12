@@ -35,10 +35,17 @@ pub(super) fn sync_facade_database(
     mut progress: IndexProgressCallback<'_>,
 ) -> SyncResult {
     crate::utils::debug_rss("sync:start");
-    emit_index_progress(&mut progress, "Scanning changes", 0, 0, None);
+    report_step(
+        &mut progress,
+        "Scanning changes",
+        "Finding source files",
+        0,
+        0,
+    );
     let files_checked = existing_source_files(project_root).len();
     crate::utils::debug_rss("sync:after existing_source_files");
-    let changes = changed_facade_files(project_root).unwrap_or_default();
+    let changes =
+        changed_facade_files_with_progress(project_root, &mut progress).unwrap_or_default();
     crate::utils::debug_rss("sync:after changed_facade_files");
     let mut changed_file_paths = Vec::new();
     changed_file_paths.extend(changes.added.iter().cloned());
@@ -49,6 +56,13 @@ pub(super) fn sync_facade_database(
         0
     } else {
         // 这里重用完整索引管线的“选中文件”模式，保证增量和全量产生同一种边解析结果。
+        report_step(
+            &mut progress,
+            "Scanning changes",
+            "Finding affected files",
+            0,
+            0,
+        );
         let result = index_facade_changed_files(project_root, Instant::now(), &changes, progress);
         crate::utils::debug_rss("sync:after index_facade_changed_files");
         result.nodes_created
@@ -67,6 +81,14 @@ pub(super) fn sync_facade_database(
 }
 
 pub(super) fn changed_facade_files(project_root: &Path) -> Result<ChangedFiles, String> {
+    changed_facade_files_with_progress(project_root, &mut None)
+}
+
+fn changed_facade_files_with_progress(
+    project_root: &Path,
+    progress: &mut IndexProgressCallback<'_>,
+) -> Result<ChangedFiles, String> {
+    report_step(progress, "Scanning changes", "Loading file metadata", 0, 0);
     let conn = open_facade_database(project_root)?;
     let tracked = read_facade_file_stats(&conn)?;
     let current_files = existing_source_files(project_root)
@@ -80,7 +102,13 @@ pub(super) fn changed_facade_files(project_root: &Path) -> Result<ChangedFiles, 
         }
     }
 
-    for path in current_files {
+    for path in with_progress(
+        current_files.into_iter(),
+        progress,
+        "Scanning changes",
+        "Checking files",
+        64,
+    ) {
         let stored = tracked.get(&path);
 
         // 预筛：已知文件且磁盘 size+mtime 与 DB 记录一致 → 直接判未变更，不读内容。

@@ -52,7 +52,7 @@ use crate::extraction::extraction_version::EXTRACTION_VERSION;
 use crate::extraction::grammars::language_key;
 use crate::extraction::index::{hash_content, scan_directory};
 use crate::extraction::tree_sitter::extract_from_source as extract_source_now;
-use crate::resolution::callback_synthesizer::synthesize_callback_edges;
+use crate::resolution::callback_synthesizer::synthesize_callback_edges_with_progress;
 use crate::resolution::frameworks::index::{ResolverRef, get_all_framework_resolvers};
 use crate::resolution::import_resolver::extract_import_mappings;
 use crate::resolution::name_matcher::{crosses_known_family, same_language_family};
@@ -86,6 +86,9 @@ pub struct IndexProgress {
     pub current: usize,
     pub total: usize,
     pub current_file: Option<String>,
+    /// Operation within the phase. Counts apply to this operation when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
 }
 
 pub(crate) type IndexProgressCallback<'a> = Option<&'a mut dyn FnMut(IndexProgress)>;
@@ -103,6 +106,7 @@ pub(crate) fn emit_index_progress(
             current,
             total,
             current_file,
+            step: None,
         });
     }
 }

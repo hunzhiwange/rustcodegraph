@@ -4,7 +4,6 @@
 //! 库 facade 的增量 sync，避免终端命令与 MCP/SDK 行为分叉。
 
 use std::fs;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -17,7 +16,7 @@ use super::super::args::{
     CLI_NAME, command_path_arg, guard_safe_root, has_flag, option_value, path_option,
     print_index_summary, print_sync_summary, resolve_init_path, resolve_project_path,
 };
-use super::super::indexer::{IndexProgressRenderer, build_sqlite_index};
+use super::super::indexer::{IndexProgressRenderer, build_sqlite_index, run_cli_sync};
 use super::super::storage::{
     database_path, initialize_sqlite_database, is_sqlite_initialized, open_sqlite_database,
     read_last_indexed_at, read_sqlite_stats, unix_ms_to_iso,
@@ -43,7 +42,10 @@ pub(crate) fn command_init(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    let mut setup = IndexProgressRenderer::new(should_index && show_progress);
+    setup.step("Initializing database", "Creating schema");
     initialize_sqlite_database(&project_root, true)?;
+    setup.finish();
     println!("Initialized RustCodeGraph in {}", project_root.display());
 
     if should_index {
@@ -88,12 +90,7 @@ pub(crate) fn command_sync(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let mut progress = IndexProgressRenderer::new(!quiet);
-    let result = run_cli_sync_with_progress(&project_root, |event| {
-        progress.on_progress(&event);
-    })?;
-    progress.finish();
-
+    let result = run_cli_sync(&project_root, !quiet)?;
     if !quiet {
         print_sync_summary(&result);
     }
@@ -114,7 +111,8 @@ pub(crate) fn command_watch(args: &[String]) -> Result<(), String> {
     let watch_options = watch_options(args)?;
     let timing = resolved_watch_timing(&watch_options);
 
-    let sync_result = run_cli_sync(&project_root)?;
+    let show_progress = !has_flag(args, "-q", "--quiet");
+    let sync_result = run_cli_sync(&project_root, show_progress)?;
     rustcodegraph::debug_rss_pub("cmd:after startup sync");
     print_sync_summary(&sync_result);
 
@@ -125,7 +123,7 @@ pub(crate) fn command_watch(args: &[String]) -> Result<(), String> {
     let mut watcher = rustcodegraph::sync::watcher::FileWatcher::new(
         &project_root,
         move || {
-            let result = run_cli_sync(&sync_project_root)
+            let result = run_cli_sync(&sync_project_root, show_progress)
                 .map_err(rustcodegraph::sync::watcher::WatchSyncError::Other)?;
             let files_changed = result.files_added + result.files_modified + result.files_removed;
             if let Ok(mut slot) = sync_latest_auto_sync.lock() {
@@ -156,9 +154,12 @@ pub(crate) fn command_watch(args: &[String]) -> Result<(), String> {
             ..rustcodegraph::sync::watcher::WatchOptions::default()
         },
     );
+    let mut startup = IndexProgressRenderer::new(show_progress);
+    startup.step("Starting watcher", "Registering directories");
     let started = watcher.start();
     rustcodegraph::debug_rss_pub("cmd:after watcher.start()");
     if started {
+        startup.step("Starting watcher", "Waiting for watcher readiness");
         watcher
             .wait_until_ready(10_000)
             .map_err(|err| format!("failed to start file watcher: {err}"))?;
@@ -172,6 +173,7 @@ pub(crate) fn command_watch(args: &[String]) -> Result<(), String> {
         return Err(format!("failed to start file watcher: {reason}"));
     }
 
+    startup.finish();
     println!(
         "Watching {} for changes (debounce {}ms, max wait {}ms, min interval {}ms). Press Ctrl-C to stop.",
         project_root.display(),
@@ -222,40 +224,6 @@ pub(crate) fn command_watch(args: &[String]) -> Result<(), String> {
         }
         thread::sleep(poll_interval);
     }
-}
-
-fn run_cli_sync(project_root: &Path) -> Result<rustcodegraph::SyncResult, String> {
-    let mut graph = rustcodegraph::CodeGraph::open(
-        project_root,
-        rustcodegraph::OpenOptions {
-            sync: false,
-            read_only: false,
-        },
-    )
-    .map_err(|err| err.message().to_owned())?;
-    let result = graph.sync(rustcodegraph::IndexOptions::default());
-    graph.close();
-    Ok(result)
-}
-
-fn run_cli_sync_with_progress<F>(
-    project_root: &Path,
-    on_progress: F,
-) -> Result<rustcodegraph::SyncResult, String>
-where
-    F: FnMut(rustcodegraph::IndexProgress),
-{
-    let mut graph = rustcodegraph::CodeGraph::open(
-        project_root,
-        rustcodegraph::OpenOptions {
-            sync: false,
-            read_only: false,
-        },
-    )
-    .map_err(|err| err.message().to_owned())?;
-    let result = graph.sync_with_progress(rustcodegraph::IndexOptions::default(), on_progress);
-    graph.close();
-    Ok(result)
 }
 
 #[derive(Debug, Clone, Copy)]
