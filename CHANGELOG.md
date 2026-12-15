@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [2.9.10] - 2026-12-15
+
 ### Breaking Changes
 
 - Prebuilt binaries for Apple Silicon and Intel Macs now require macOS 26 or later.
@@ -350,3 +353,4 @@
 [2.0.7]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.7
 [2.0.8]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.8
 [2.0.9]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.9
+[2.9.10]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.9.10

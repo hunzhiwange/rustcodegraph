@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "rustcodegraph"
-version = "2.0.9"
+version = "2.9.10"
 dependencies = [
  "cc",
  "jsonc-parser",
