@@ -8,7 +8,7 @@ use crate::extraction::grammars::is_source_file;
 use super::constants::MAX_FILE_SIZE;
 use super::helpers::normalize_slashes;
 use super::ignore::{
-    ScopeIgnore, build_scope_ignore, discover_embedded_repo_roots, is_code_graph_data_path,
+    ScopeIgnore, build_scope_ignore, discover_repo_boundaries, is_code_graph_data_path,
 };
 use super::results::GitChanges;
 
@@ -23,7 +23,7 @@ fn collect_git_files(
     let tracked = Command::new("git")
         .arg("-C")
         .arg(repo_dir)
-        .args(["ls-files", "-z", "-c", "--recurse-submodules"])
+        .args(["ls-files", "-z", "-c", "--no-recurse-submodules"])
         .output();
     if let Ok(output) = tracked {
         for rel in String::from_utf8_lossy(&output.stdout).split('\0') {
@@ -82,16 +82,16 @@ fn get_git_visible_files(root_dir: impl AsRef<Path>) -> Option<HashSet<String>> 
     if !root_dir.join(".git").exists() || !is_git_work_tree(root_dir) {
         return None;
     }
-    let embedded_roots = discover_embedded_repo_roots(root_dir)
-        .into_iter()
-        .collect::<HashSet<_>>();
+    let (embedded_roots, submodules) = discover_repo_boundaries(root_dir);
+    let embedded_set = embedded_roots.iter().cloned().collect::<HashSet<_>>();
     let mut files = HashSet::new();
-    collect_git_files(root_dir, "", &mut files, Some(&embedded_roots));
+    collect_git_files(root_dir, "", &mut files, Some(&embedded_set));
     // 嵌入式仓库有自己的 tracked/untracked 集合，必须用它自己的 cwd 查询，
     // 再加回外层相对路径前缀。
     for root in &embedded_roots {
         collect_git_files(&root_dir.join(root), root, &mut files, None);
     }
+    files.retain(|path| !super::ignore::in_submodule(&submodules, path));
     Some(files)
 }
 
@@ -116,7 +116,7 @@ pub(super) fn get_git_changed_files(root_dir: impl AsRef<Path>) -> Option<GitCha
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(root_dir)
-        .args(["status", "--porcelain=v1", "-z"])
+        .args(["status", "--porcelain=v1", "--ignore-submodules=all", "-z"])
         .output()
         .ok()?;
     let mut changes = GitChanges::default();

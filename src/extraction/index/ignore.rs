@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -31,6 +32,7 @@ impl DefaultIgnore {
 
 #[derive(Debug, Clone)]
 pub struct ScopeIgnore {
+    submodules: HashSet<String>,
     root_matcher: DefaultIgnore,
     embedded: Vec<(String, DefaultIgnore)>,
     nested: Vec<(String, DefaultIgnore)>,
@@ -50,6 +52,7 @@ impl ScopeIgnore {
         let mut nested = nested;
         nested.sort_by_key(|(root, _)| std::cmp::Reverse(root.len()));
         Self {
+            submodules: HashSet::new(),
             root_matcher,
             embedded,
             nested,
@@ -57,9 +60,13 @@ impl ScopeIgnore {
         }
     }
 
+    pub(crate) fn is_submodule_path(&self, rel: &str) -> bool {
+        in_submodule(&self.submodules, rel)
+    }
+
     pub fn ignores(&self, rel: &str) -> bool {
         let rel = normalize_slashes(rel);
-        if is_code_graph_data_path(&rel) {
+        if is_code_graph_data_path(&rel) || self.is_submodule_path(&rel) {
             return true;
         }
         // 普通嵌套 .gitignore 只影响它所在的子树，不会重置外层默认忽略语义。
@@ -131,7 +138,13 @@ fn list_ignored_dirs(repo_dir: &Path) -> Vec<String> {
         .env("GIT_OPTIONAL_LOCKS", "0") // Skip writing Git's refreshed stat cache.
         .arg("-C")
         .arg(repo_dir)
-        .args(["status", "--ignored=matching", "--porcelain=v1", "-z"])
+        .args([
+            "status",
+            "--ignore-submodules=all",
+            "--ignored=matching",
+            "--porcelain=v1",
+            "-z",
+        ])
         .output();
     let Ok(output) = output else {
         return Vec::new();
@@ -162,7 +175,47 @@ enum GitDirKind {
     None,
 }
 
-fn find_nested_git_repos(abs_dir: &Path, rel_prefix: &str) -> Vec<String> {
+pub(super) fn in_submodule(roots: &HashSet<String>, path: &str) -> bool {
+    Path::new(path).ancestors().any(|ancestor| {
+        ancestor
+            .to_str()
+            .is_some_and(|s| roots.contains(s.trim_end_matches('/')))
+    })
+}
+
+// Git stores submodules as gitlinks in the owning repository's index, even
+// when their checkout is absent or still uses an embedded .git directory.
+fn add_gitlinks(dir: &Path, prefix: &str, roots: &mut HashSet<String>) {
+    if !dir.join(".git").exists() {
+        return;
+    }
+    let Ok(output) = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "--stage", "-z", "--no-recurse-submodules"])
+        .output()
+    else {
+        return;
+    };
+    for entry in output.stdout.split(|&b| b == 0) {
+        if entry.starts_with(b"160000 ")
+            && let Some(tab) = entry.iter().position(|&b| b == b'\t')
+        {
+            let path = String::from_utf8_lossy(&entry[tab + 1..]);
+            roots.insert(if prefix.is_empty() {
+                path.into_owned()
+            } else {
+                format!("{prefix}/{path}")
+            });
+        }
+    }
+}
+
+fn find_nested_git_repos(
+    abs_dir: &Path,
+    rel_prefix: &str,
+    submodules: &mut HashSet<String>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut queue = vec![(abs_dir.to_path_buf(), rel_prefix.to_owned(), 0usize)];
     let mut visited = 0usize;
@@ -193,8 +246,14 @@ fn find_nested_git_repos(abs_dir: &Path, rel_prefix: &str) -> Vec<String> {
             } else {
                 format!("{prefix}/{name}")
             };
+            if submodules.contains(&rel) {
+                continue;
+            }
             match classify_git_dir(&path) {
-                GitDirKind::Embedded => out.push(rel),
+                GitDirKind::Embedded => {
+                    add_gitlinks(&path, &rel, submodules);
+                    out.push(rel);
+                }
                 GitDirKind::Worktree | GitDirKind::None => {
                     queue.push((path, rel, depth + 1));
                 }
@@ -210,9 +269,10 @@ pub fn build_scope_ignore(
     embedded_roots: Option<Vec<String>>,
 ) -> ScopeIgnore {
     let root_dir = root_dir.as_ref();
-    let roots = embedded_roots.unwrap_or_else(|| discover_embedded_repo_roots(root_dir));
+    let (discovered, submodules) = discover_repo_boundaries(root_dir);
+    let roots = embedded_roots.unwrap_or(discovered);
     // 一次构建出“根规则 + 普通嵌套规则 + 嵌入式仓库规则”，扫描和 watcher 可共享同一语义。
-    let nested = discover_nested_gitignore_roots(root_dir)
+    let nested = discover_nested_gitignore_roots(root_dir, &submodules)
         .into_iter()
         .map(|root| {
             let matcher = build_default_ignore(root_dir.join(&root));
@@ -226,16 +286,28 @@ pub fn build_scope_ignore(
             (root, matcher)
         })
         .collect();
-    ScopeIgnore::new(build_default_ignore(root_dir), embedded, nested)
+    let mut matcher = ScopeIgnore::new(build_default_ignore(root_dir), embedded, nested);
+    matcher.submodules = submodules;
+    matcher
 }
 
 pub fn discover_embedded_repo_roots(root_dir: impl AsRef<Path>) -> Vec<String> {
-    let root_dir = root_dir.as_ref();
-    let mut roots = find_nested_git_repos(root_dir, "");
-    roots.extend(find_ignored_embedded_repos(root_dir));
+    discover_repo_boundaries(root_dir.as_ref()).0
+}
+
+pub(super) fn discover_repo_boundaries(root_dir: &Path) -> (Vec<String>, HashSet<String>) {
+    let mut submodules = HashSet::new();
+    add_gitlinks(root_dir, "", &mut submodules);
+    let mut roots = find_nested_git_repos(root_dir, "", &mut submodules);
+    for root in find_ignored_embedded_repos(root_dir) {
+        if !in_submodule(&submodules, &root) && !roots.contains(&root) {
+            add_gitlinks(&root_dir.join(&root), &root, &mut submodules);
+            roots.push(root);
+        }
+    }
     roots.sort();
     roots.dedup();
-    roots
+    (roots, submodules)
 }
 
 fn find_ignored_embedded_repos(repo_dir: &Path) -> Vec<String> {
@@ -245,7 +317,7 @@ fn find_ignored_embedded_repos(repo_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-fn discover_nested_gitignore_roots(root_dir: &Path) -> Vec<String> {
+fn discover_nested_gitignore_roots(root_dir: &Path, submodules: &HashSet<String>) -> Vec<String> {
     let mut out = Vec::new();
     let mut queue = vec![(root_dir.to_path_buf(), String::new(), 0usize)];
     let mut visited = 0usize;
@@ -276,6 +348,9 @@ fn discover_nested_gitignore_roots(root_dir: &Path) -> Vec<String> {
             } else {
                 format!("{prefix}/{name}")
             };
+            if submodules.contains(&rel) {
+                continue;
+            }
             if path.join(".gitignore").is_file() {
                 out.push(rel.clone());
             }

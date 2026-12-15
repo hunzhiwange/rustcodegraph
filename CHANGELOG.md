@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixes
+
+- Parent projects now skip third-party Git submodules during indexing and watch, and syncing removes their previously indexed files.
+
+
 
 ## [2.0.8] - 2026-12-12
 
