@@ -136,7 +136,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
     # Cross-compile the Intel binary on Apple Silicon, including when rebuilding older tags.
-    runs-on: ${{ contains(join(matrix.targets, ','), 'apple-darwin') && 'macos-15' || matrix.runner }}
+    runs-on: ${{ contains(join(matrix.targets, ','), 'apple-darwin') && 'macos-26' || matrix.runner }}
     container: ${{ matrix.container && matrix.container.image || null }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -171,7 +171,7 @@ jobs:
       - name: Configure macOS deployment target
         if: ${{ contains(join(matrix.targets, ','), 'apple-darwin') }}
         shell: bash
-        run: echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+        run: echo "MACOSX_DEPLOYMENT_TARGET=26.0" >> "$GITHUB_ENV"
       - name: Install Intel Rust target
         if: ${{ contains(matrix.targets, 'x86_64-apple-darwin') }}
         run: rustup target add x86_64-apple-darwin

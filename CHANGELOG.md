@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Prebuilt binaries for Apple Silicon and Intel Macs now require macOS 26 or later.
 
 ## [2.0.9] - 2026-12-15
 
