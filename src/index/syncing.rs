@@ -32,8 +32,19 @@ pub fn facade_watch_memory_skips() -> u64 {
 pub(super) fn sync_facade_database(
     project_root: &Path,
     started: Instant,
-    mut progress: IndexProgressCallback<'_>,
+    progress: IndexProgressCallback<'_>,
 ) -> SyncResult {
+    reconcile_project(project_root, started, progress).unwrap_or_else(|_| SyncResult {
+        duration_ms: started.elapsed().as_millis() as u64,
+        ..Default::default()
+    })
+}
+
+fn reconcile_project(
+    project_root: &Path,
+    started: Instant,
+    mut progress: IndexProgressCallback<'_>,
+) -> Result<SyncResult, String> {
     crate::utils::debug_rss("sync:start");
     report_step(
         &mut progress,
@@ -42,11 +53,20 @@ pub(super) fn sync_facade_database(
         0,
         0,
     );
-    let files_checked = existing_source_files(project_root).len();
+    let sources = existing_source_files(project_root);
     crate::utils::debug_rss("sync:after existing_source_files");
-    let changes =
-        changed_facade_files_with_progress(project_root, &mut progress).unwrap_or_default();
+    let changes = changed_facade_files_with_progress(project_root, &sources, &mut progress)?;
     crate::utils::debug_rss("sync:after changed_facade_files");
+    apply_changes(project_root, started, &sources, changes, progress)
+}
+
+fn apply_changes(
+    project_root: &Path,
+    started: Instant,
+    sources: &[String],
+    changes: ChangedFiles,
+    mut progress: IndexProgressCallback<'_>,
+) -> Result<SyncResult, String> {
     let mut changed_file_paths = Vec::new();
     changed_file_paths.extend(changes.added.iter().cloned());
     changed_file_paths.extend(changes.modified.iter().cloned());
@@ -63,13 +83,20 @@ pub(super) fn sync_facade_database(
             0,
             0,
         );
-        let result = index_facade_changed_files(project_root, Instant::now(), &changes, progress);
+        let result =
+            index_facade_changed_files(project_root, Instant::now(), &changes, sources, progress);
         crate::utils::debug_rss("sync:after index_facade_changed_files");
+        if !result.success {
+            return Err(format!(
+                "Failed to index changed files: {:?}",
+                result.errors
+            ));
+        }
         result.nodes_created
     };
 
-    SyncResult {
-        files_checked,
+    Ok(SyncResult {
+        files_checked: sources.len(),
         files_added: changes.added.len(),
         files_modified: changes.modified.len(),
         files_removed: changes.removed.len(),
@@ -77,23 +104,26 @@ pub(super) fn sync_facade_database(
         duration_ms: started.elapsed().as_millis() as u64,
         changed_file_paths: (!changed_file_paths.is_empty()).then_some(changed_file_paths),
         memory_skipped: false,
-    }
+    })
 }
 
 pub(super) fn changed_facade_files(project_root: &Path) -> Result<ChangedFiles, String> {
-    changed_facade_files_with_progress(project_root, &mut None)
+    changed_facade_files_with_progress(
+        project_root,
+        &existing_source_files(project_root),
+        &mut None,
+    )
 }
 
 fn changed_facade_files_with_progress(
     project_root: &Path,
+    sources: &[String],
     progress: &mut IndexProgressCallback<'_>,
 ) -> Result<ChangedFiles, String> {
     report_step(progress, "Scanning changes", "Loading file metadata", 0, 0);
     let conn = open_facade_database(project_root)?;
     let tracked = read_facade_file_stats(&conn)?;
-    let current_files = existing_source_files(project_root)
-        .into_iter()
-        .collect::<HashSet<_>>();
+    let current_files = sources.iter().cloned().collect::<HashSet<_>>();
     let mut changes = ChangedFiles::default();
 
     for path in tracked.keys() {
@@ -114,13 +144,9 @@ fn changed_facade_files_with_progress(
         // 预筛：已知文件且磁盘 size+mtime 与 DB 记录一致 → 直接判未变更，不读内容。
         // metadata 取不到（权限/竞态）时退回读内容确认，保证不漏判。
         if let Some(stored) = stored
-            && let Ok(metadata) = fs::metadata(project_root.join(&path))
+            && stored.matches_disk(&project_root.join(&path))
         {
-            let disk_size = metadata.len() as ByteSize;
-            let disk_mtime = metadata.modified().ok().map(system_time_ms);
-            if disk_size == stored.size && disk_mtime == Some(stored.modified_at) {
-                continue;
-            }
+            continue;
         }
 
         // 新文件，或 stat 变了（含 stat 不可用）：读内容做 hash 确认。
@@ -149,6 +175,15 @@ pub(super) struct FacadeFileStat {
     pub content_hash: String,
 }
 
+impl FacadeFileStat {
+    pub(super) fn matches_disk(&self, path: &Path) -> bool {
+        fs::metadata(path).is_ok_and(|metadata| {
+            metadata.len() as ByteSize == self.size
+                && metadata.modified().ok().map(system_time_ms) == Some(self.modified_at)
+        })
+    }
+}
+
 pub(super) fn read_facade_file_stats(
     conn: &Connection,
 ) -> Result<HashMap<String, FacadeFileStat>, String> {
@@ -173,4 +208,96 @@ pub(super) fn read_facade_file_stats(
         out.insert(path, stat);
     }
     Ok(out)
+}
+
+// Only ordinary, visible Git files can use this short path. Directory changes,
+// renames with a missing endpoint, and languages with project-wide dependency
+// expansion reuse the normal discovery path.
+pub(super) fn sync_watch_batch(
+    project_root: &Path,
+    paths: &[String],
+    mut progress: IndexProgressCallback<'_>,
+) -> Result<SyncResult, String> {
+    let started = Instant::now();
+    report_step(
+        &mut progress,
+        "Scanning changes",
+        "Checking watch batch",
+        0,
+        0,
+    );
+    if paths.is_empty()
+        || paths.len() > 128
+        || !project_root.join(".git").exists()
+        || paths.iter().any(|path| {
+            !Path::new(path)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+                || crate::directory::is_code_graph_data_dir(
+                    path.split('/').next().unwrap_or_default(),
+                )
+                || path.contains('\\')
+                || !crate::extraction::grammars::is_source_file(path)
+                || !project_root.join(path).is_file()
+                || {
+                    let language = detect_language(path, None);
+                    matches!(language, Language::C | Language::Cpp)
+                        || language_requires_project_sources(language)
+                }
+        })
+    {
+        return reconcile_project(project_root, started, progress);
+    }
+    // Git owns discovery for these projects. Check the pathspecs against the
+    // same tracked/untracked rules, falling back for embedded repositories.
+    let visible = std::process::Command::new("git")
+        .current_dir(project_root)
+        .args([
+            "--literal-pathspecs",
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ])
+        .args(paths)
+        .output();
+    let Ok(output) = visible else {
+        return reconcile_project(project_root, started, progress);
+    };
+    let names = output.stdout.split(|b| *b == 0).collect::<HashSet<_>>();
+    if !output.status.success() || paths.iter().any(|p| !names.contains(p.as_bytes())) {
+        return reconcile_project(project_root, started, progress);
+    }
+    let conn = open_facade_database(project_root)?;
+    let mut lookup = conn
+        .prepare("SELECT content_hash FROM files WHERE path = ?")
+        .map_err(|err| err.to_string())?;
+    let mut changes = ChangedFiles::default();
+    let mut sources = paths.to_vec();
+    sources.sort();
+    sources.dedup();
+    for path in with_progress(
+        sources.iter(),
+        &mut progress,
+        "Scanning changes",
+        "Checking notified files",
+        64,
+    ) {
+        let stored: Option<String> = lookup
+            .query_row([path], |row| row.get(0))
+            .optional()
+            .map_err(|err| err.to_string())?;
+        let source = fs::read_to_string(project_root.join(path))
+            .map_err(|err| format!("failed to read {path}: {err}"))?;
+        match stored {
+            None => changes.added.push(path.clone()),
+            Some(hash) if hash != hash_content(&source) => changes.modified.push(path.clone()),
+            _ => {}
+        }
+    }
+    drop(lookup);
+    drop(conn);
+    apply_changes(project_root, started, &sources, changes, progress)
 }

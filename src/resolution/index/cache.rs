@@ -65,6 +65,10 @@ impl<'db> ReferenceResolver<'db> {
         if self.caches_warmed {
             return;
         }
+        self.refresh_lookup_sets();
+    }
+
+    pub(super) fn refresh_lookup_sets(&mut self) {
         // `known_*` 是解析前的轻量索引快照，专门服务快速剪枝；它们不是
         // 权威数据源，真正解析仍会通过 QueryBuilder 拉取节点和边。
         self.known_files = Some(
@@ -72,14 +76,16 @@ impl<'db> ReferenceResolver<'db> {
                 .get_all_file_paths()
                 .unwrap_or_default()
                 .into_iter()
-                .collect(),
+                .collect::<std::collections::HashSet<_>>()
+                .into(),
         );
         self.known_names = Some(
             self.queries
                 .get_all_node_names()
                 .unwrap_or_default()
                 .into_iter()
-                .collect(),
+                .collect::<std::collections::HashSet<_>>()
+                .into(),
         );
         self.caches_warmed = true;
     }

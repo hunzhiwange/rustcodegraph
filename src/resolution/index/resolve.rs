@@ -25,6 +25,15 @@ impl<'db> ReferenceResolver<'db> {
         refs: &[UnresolvedReference],
         workers: usize,
     ) -> ResolutionResult {
+        self.resolve_parallel_batch(refs, workers, &mut None)
+    }
+
+    pub(super) fn resolve_parallel_batch(
+        &mut self,
+        refs: &[UnresolvedReference],
+        workers: usize,
+        snapshot_version: &mut Option<i64>,
+    ) -> ResolutionResult {
         let workers = workers.min(4).min(refs.len());
         // Bound duplicated caches and task results; larger requests use the serial path.
         if refs.len() > 1000 {
@@ -35,6 +44,17 @@ impl<'db> ReferenceResolver<'db> {
             return self.resolve_all(refs, None);
         }
         let path = path.unwrap();
+        // Construct a single snapshot inside the guarded read window. Workers
+        // share immutable names/paths and keep their mutable lookup caches local.
+        // This batch loop only writes edges and reference queues itself. Other
+        // connections can change names and files between guarded read windows.
+        let version = self.queries.data_version();
+        if version.is_none() || version != *snapshot_version {
+            self.refresh_lookup_sets();
+            *snapshot_version = version;
+        }
+        let names = &self.known_names;
+        let files = &self.known_files;
         let root = &self.project_root;
         let tokens = self.queries.get_project_name_tokens();
         let computed = std::thread::scope(|scope| {
@@ -48,6 +68,9 @@ impl<'db> ReferenceResolver<'db> {
                         let mut queries = crate::db::queries::QueryBuilder::new(db.as_mut());
                         queries.set_project_name_tokens(tokens.clone());
                         let mut resolver = ReferenceResolver::new(root.clone(), queries);
+                        resolver.known_names = names.clone();
+                        resolver.known_files = files.clone();
+                        resolver.caches_warmed = true;
                         let result = resolver.resolve_all(chunk, None);
                         Some((
                             result,
@@ -214,16 +237,15 @@ impl<'db> ReferenceResolver<'db> {
     }
 
     fn matches_any_import(&mut self, reference: &UnresolvedRef) -> bool {
-        self.get_import_mappings(&reference.file_path, reference.language)
-            .into_iter()
+        self.shared_import_mappings(&reference.file_path, reference.language)
+            .iter()
             .any(|imp| {
-                imp.local_name == reference.reference_name
-                    || reference
-                        .reference_name
-                        .starts_with(&format!("{}.", imp.local_name))
-                    || reference
-                        .reference_name
-                        .starts_with(&format!("{}::", imp.local_name))
+                reference
+                    .reference_name
+                    .strip_prefix(&imp.local_name)
+                    .is_some_and(|tail| {
+                        tail.is_empty() || tail.starts_with('.') || tail.starts_with("::")
+                    })
             })
     }
 

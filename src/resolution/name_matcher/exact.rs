@@ -6,32 +6,31 @@
 use crate::resolution::types::{ResolutionContext, ResolvedBy, ResolvedRef, UnresolvedRef};
 use crate::types::{Node, NodeKind, ReferenceKind};
 
-use super::common::{apply_language_gate, compute_path_proximity, resolved};
+use super::common::{compute_path_proximity, language_allowed, resolved};
 
 pub fn match_by_exact_name(
     reference: &UnresolvedRef,
     context: &mut dyn ResolutionContext,
 ) -> Option<ResolvedRef> {
-    let candidates = apply_language_gate(
-        context.get_nodes_by_name(&reference.reference_name),
-        reference,
-    );
-    if candidates.is_empty() {
-        return None;
-    }
-    if candidates.len() == 1 {
+    let nodes = context.shared_nodes_by_name(&reference.reference_name);
+    let mut candidates = nodes
+        .iter()
+        .filter(|n| language_allowed(n, reference))
+        .peekable();
+    let first = candidates.next()?;
+    if candidates.peek().is_none() {
         return Some(resolved(
             reference,
-            &candidates[0].id,
-            if candidates[0].language != reference.language {
-                0.5
-            } else {
+            &first.id,
+            if first.language == reference.language {
                 0.9
+            } else {
+                0.5
             },
             ResolvedBy::ExactMatch,
         ));
     }
-    let best = find_best_match(reference, &candidates)?;
+    let best = find_best_match(reference, std::iter::once(first).chain(candidates))?;
     let proximity = compute_path_proximity(&reference.file_path, &best.file_path);
     Some(resolved(
         reference,
@@ -62,7 +61,7 @@ pub fn match_by_qualified_name(
         .reference_name
         .split([':', '.'])
         .rfind(|part| !part.is_empty())?;
-    for candidate in context.get_nodes_by_name(last_name) {
+    for candidate in context.shared_nodes_by_name(last_name).iter() {
         if candidate
             .qualified_name
             .ends_with(&reference.reference_name)
@@ -78,7 +77,10 @@ pub fn match_by_qualified_name(
     None
 }
 
-fn find_best_match(reference: &UnresolvedRef, candidates: &[Node]) -> Option<Node> {
+fn find_best_match<'a>(
+    reference: &UnresolvedRef,
+    candidates: impl Iterator<Item = &'a Node>,
+) -> Option<&'a Node> {
     // 同文件和同语言权重最高；路径接近度只是 tie-breaker，避免 monorepo 中同名
     // API 被远处 package 抢走。
     let mut best_score = -1.0;
@@ -124,7 +126,7 @@ fn find_best_match(reference: &UnresolvedRef, candidates: &[Node]) -> Option<Nod
         }
         if score > best_score {
             best_score = score;
-            best_node = Some(candidate.clone());
+            best_node = Some(candidate);
         }
     }
 

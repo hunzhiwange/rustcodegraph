@@ -219,9 +219,14 @@ fn run_with_graph<T>(
     result
 }
 
-pub(crate) fn run_cli_sync(project_root: &Path, show_progress: bool) -> Result<SyncResult, String> {
-    run_with_graph(project_root, show_progress, |graph, report| {
-        Ok(graph.sync_with_progress(IndexOptions::default(), report))
+pub(crate) fn run_cli_sync(
+    project_root: &Path,
+    show_progress: bool,
+    paths: Option<&[String]>,
+) -> Result<SyncResult, String> {
+    run_with_graph(project_root, show_progress, |graph, report| match paths {
+        Some(paths) => graph.sync_watch_batch_with_progress(paths, report),
+        None => Ok(graph.sync_with_progress(IndexOptions::default(), report)),
     })
 }
 

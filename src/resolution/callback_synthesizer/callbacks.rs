@@ -3,6 +3,7 @@
 //! 这些 pass 不依赖某个框架，而是识别常见“注册函数 -> dispatcher -> handler”
 //! 模式。所有匹配都带 fanout 上限，宁可漏掉超大事件总线，也不写入高噪声全连接。
 
+use crate::resolution::types::SourceFilter;
 use std::collections::{HashMap, HashSet};
 
 use regex::Regex;
@@ -12,10 +13,7 @@ use crate::db::queries::QueryBuilder;
 use crate::resolution::types::ResolutionContext;
 use crate::types::{Edge, EdgeKind, Node, NodeKind};
 
-use super::common::{
-    EVENT_FANOUT_CAP, MAX_CALLBACKS_PER_CHANNEL, edge, enclosing_fn, method_and_function_nodes,
-    slice_lines,
-};
+use super::common::{EVENT_FANOUT_CAP, MAX_CALLBACKS_PER_CHANNEL, edge, enclosing_fn, slice_lines};
 
 fn registrar_name(name: &str) -> bool {
     (name.starts_with("on")
@@ -72,34 +70,44 @@ fn dispatcher_field(src: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
+fn callable_nodes(queries: &mut QueryBuilder, file: &str) -> impl Iterator<Item = Node> {
+    queries
+        .get_nodes_by_file(file)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| matches!(n.kind, NodeKind::Function | NodeKind::Method))
+}
+
 pub(super) fn field_channel_edges(
     queries: &mut QueryBuilder,
     ctx: &mut dyn ResolutionContext,
+    callable_files: &[String],
 ) -> Vec<Edge> {
     // 识别 `onX(handler)` 把 handler 放进 `this.callbacks`，以及 `emitX()` 遍历
     // 同一字段的模式。限定同文件字段名，避免跨类同名字段误连。
     let mut registrars: Vec<(Node, String)> = Vec::new();
     let mut dispatchers: Vec<(Node, String)> = Vec::new();
-    for node in method_and_function_nodes(queries) {
-        let is_reg = registrar_name(&node.name);
-        let is_disp = dispatcher_name(&node.name);
-        if !is_reg && !is_disp {
-            continue;
-        }
-        let Some(content) = ctx.read_file(&node.file_path) else {
+    for file in callable_files {
+        let Some(content) = ctx.read_matching_source(file, SourceFilter::FieldCallback) else {
             continue;
         };
-        let Some(src) = slice_lines(&content, node.start_line, node.end_line) else {
-            continue;
-        };
-        if is_reg && let Some(field) = registrar_field(&src) {
-            registrars.push((node.clone(), field));
-        }
-        if is_disp && let Some(field) = dispatcher_field(&src) {
-            dispatchers.push((node.clone(), field));
+        for node in callable_nodes(queries, file) {
+            let is_reg = registrar_name(&node.name);
+            let is_disp = dispatcher_name(&node.name);
+            if !is_reg && !is_disp {
+                continue;
+            }
+            let Some(src) = slice_lines(&content, node.start_line, node.end_line) else {
+                continue;
+            };
+            if is_reg && let Some(field) = registrar_field(&src) {
+                registrars.push((node.clone(), field));
+            }
+            if is_disp && let Some(field) = dispatcher_field(&src) {
+                dispatchers.push((node.clone(), field));
+            }
         }
     }
-
     let mut edges = Vec::new();
     let mut seen = HashSet::new();
     for (registrar, field) in registrars {
@@ -185,6 +193,7 @@ pub(super) fn field_channel_edges(
 pub(super) fn closure_collection_edges(
     queries: &mut QueryBuilder,
     ctx: &mut dyn ResolutionContext,
+    callable_files: &[String],
 ) -> Vec<Edge> {
     // Kotlin/Swift/JS 等代码常把闭包 append 到集合，再 forEach 调用；这里用字段名
     // 作为 channel，但超过小规模 fanout 时放弃，防止全局 callback list 爆炸。
@@ -201,53 +210,69 @@ pub(super) fn closure_collection_edges(
 
     let mut dispatchers: HashMap<String, Vec<(Node, u64)>> = HashMap::new();
     let mut registrars: HashMap<String, Vec<(Node, u64)>> = HashMap::new();
-    for node in method_and_function_nodes(queries) {
-        let Some(content) = ctx.read_file(&node.file_path) else {
+    // A registrar cannot produce an edge without a matching closure dispatch.
+    // Test the mandatory dispatch syntax before loading any function bodies.
+    if !callable_files.iter().any(|file| {
+        ctx.read_matching_source(file, SourceFilter::ClosureDispatch)
+            .is_some_and(|src| DISPATCH_RE.is_match(&src))
+    }) {
+        return Vec::new();
+    }
+    for file in callable_files {
+        let Some(content) = ctx.read_file(file) else {
             continue;
         };
-        let Some(src) = slice_lines(&content, node.start_line, node.end_line) else {
-            continue;
-        };
-        if !src.contains(".forEach")
-            && !src.contains(".append(")
-            && !src.contains(".add(")
-            && !src.contains(".push(")
-            && !src.contains(".insert(")
+        if ![".forEach", ".append(", ".add(", ".push(", ".insert("]
+            .iter()
+            .any(|token| content.contains(token))
         {
             continue;
         }
-        let line_at = |idx: usize| node.start_line + super::common::prefix_line_count(&src, idx);
-        for cap in DISPATCH_RE.captures_iter(&src) {
-            let field = cap[1].to_string();
-            dispatchers
-                .entry(field)
-                .or_default()
-                .push((node.clone(), line_at(cap.get(0).unwrap().start())));
-        }
-        for cap in APPEND_WRITE_RE.captures_iter(&src) {
-            let field = cap
-                .get(2)
-                .or_else(|| cap.get(1))
-                .unwrap()
-                .as_str()
-                .to_string();
-            registrars
-                .entry(field)
-                .or_default()
-                .push((node.clone(), line_at(cap.get(0).unwrap().start())));
-        }
-        for cap in APPEND_DIRECT_RE.captures_iter(&src) {
-            let field = cap[1].to_string();
-            if field.chars().all(|ch| ch.is_ascii_digit()) {
+        for node in callable_nodes(queries, file) {
+            let Some(src) = slice_lines(&content, node.start_line, node.end_line) else {
+                continue;
+            };
+            if !src.contains(".forEach")
+                && !src.contains(".append(")
+                && !src.contains(".add(")
+                && !src.contains(".push(")
+                && !src.contains(".insert(")
+            {
                 continue;
             }
-            registrars
-                .entry(field)
-                .or_default()
-                .push((node.clone(), line_at(cap.get(0).unwrap().start())));
+            let line_at =
+                |idx: usize| node.start_line + super::common::prefix_line_count(&src, idx);
+            for cap in DISPATCH_RE.captures_iter(&src) {
+                let field = cap[1].to_string();
+                dispatchers
+                    .entry(field)
+                    .or_default()
+                    .push((node.clone(), line_at(cap.get(0).unwrap().start())));
+            }
+            for cap in APPEND_WRITE_RE.captures_iter(&src) {
+                let field = cap
+                    .get(2)
+                    .or_else(|| cap.get(1))
+                    .unwrap()
+                    .as_str()
+                    .to_string();
+                registrars
+                    .entry(field)
+                    .or_default()
+                    .push((node.clone(), line_at(cap.get(0).unwrap().start())));
+            }
+            for cap in APPEND_DIRECT_RE.captures_iter(&src) {
+                let field = cap[1].to_string();
+                if field.chars().all(|ch| ch.is_ascii_digit()) {
+                    continue;
+                }
+                registrars
+                    .entry(field)
+                    .or_default()
+                    .push((node.clone(), line_at(cap.get(0).unwrap().start())));
+            }
         }
     }
-
     let mut edges = Vec::new();
     let mut seen = HashSet::new();
     for (field, disps) in dispatchers {
@@ -300,7 +325,7 @@ pub(super) fn event_emitter_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> 
     let mut emits_by_event: HashMap<String, HashSet<String>> = HashMap::new();
     let mut handlers_by_event: HashMap<String, HashMap<String, String>> = HashMap::new();
     for file in ctx.get_all_files() {
-        let Some(content) = ctx.read_file(&file) else {
+        let Some(content) = ctx.read_matching_source(&file, SourceFilter::EventEmitter) else {
             continue;
         };
         let has_emit = content.contains(".emit(")

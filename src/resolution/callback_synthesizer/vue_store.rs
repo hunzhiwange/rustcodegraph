@@ -1,6 +1,7 @@
 //! Vue store dispatch based on AST registrations and exact local/import bindings.
 //! Source: upstream 15483713 piniaStoreEdges/vuexDispatchEdges. No global-name fallback.
 use super::common::{edge, enclosing_fn};
+use crate::resolution::types::SourceFilter;
 use crate::{
     resolution::types::ResolutionContext,
     types::{Edge, EdgeKind, Language, Node},
@@ -215,22 +216,13 @@ pub(super) fn vue_store_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> {
     let registration_files: HashSet<_> = paths
         .iter()
         .filter(|file| {
-            ctx.read_file(file).is_some_and(|source| {
-                [
-                    "defineStore",
-                    "createStore",
-                    "actions",
-                    "mutations",
-                    "namespaced",
-                ]
-                .iter()
-                .any(|word| source.contains(word))
-            })
+            ctx.read_matching_source(file, SourceFilter::VueStore)
+                .is_some()
         })
         .cloned()
         .collect();
     let mut files = HashMap::new();
-    for file in paths {
+    for file in ctx.javascript_candidate_files() {
         let nodes = ctx.get_nodes_in_file(&file);
         let Some(language) = nodes.first().map(|n| n.language).filter(|l| {
             matches!(

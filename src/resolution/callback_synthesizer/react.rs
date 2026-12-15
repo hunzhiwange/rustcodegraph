@@ -3,6 +3,7 @@
 //! React flow 需要同时跨过 `setState -> render` 和 `render -> child component`；
 //! 只补其中一段会让 agent 继续钻源码，所以这里把两段都作为保守 heuristic 边。
 
+use crate::resolution::types::SourceFilter;
 use std::collections::{BTreeMap, HashSet};
 
 use regex::Regex;
@@ -25,7 +26,7 @@ pub(super) fn react_render_edges(
     let mut edges = Vec::new();
     let mut seen = HashSet::new();
     for cls in queries
-        .get_nodes_by_kind(NodeKind::Class)
+        .classes_with_named_method("render")
         .unwrap_or_default()
     {
         let children = children_of_kind(queries, &cls.id, NodeKind::Method);
@@ -79,12 +80,9 @@ pub(super) fn react_jsx_child_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge
     let mut edges = Vec::new();
     let mut seen = HashSet::new();
     for file in ctx.get_all_files() {
-        let Some(content) = ctx.read_file(&file) else {
+        let Some(content) = ctx.read_matching_source(&file, SourceFilter::JsxChild) else {
             continue;
         };
-        if !content.contains("</") && !content.contains("/>") {
-            continue;
-        }
         let parents = ctx
             .get_nodes_in_file(&file)
             .into_iter()

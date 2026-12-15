@@ -133,6 +133,64 @@ pub struct FrameworkExtractionResult {
     pub references: Vec<UnresolvedRef>,
 }
 
+/// Cheap, necessary source evidence used before consulting the graph.
+#[derive(Clone, Copy)]
+pub enum SourceFilter {
+    FieldCallback,
+    ClosureDispatch,
+    EventEmitter,
+    VueStore,
+    SocketIo,
+    JsxChild,
+    CeleryTask,
+}
+
+impl SourceFilter {
+    pub(crate) fn mask(source: &str) -> u8 {
+        [
+            Self::FieldCallback,
+            Self::ClosureDispatch,
+            Self::EventEmitter,
+            Self::VueStore,
+            Self::SocketIo,
+            Self::JsxChild,
+            Self::CeleryTask,
+        ]
+        .into_iter()
+        .filter(|filter| filter.matches(source))
+        .fold(0, |bits, filter| bits | (1 << filter as u8))
+    }
+
+    pub(crate) fn matches(self, source: &str) -> bool {
+        match self {
+            Self::FieldCallback => source.contains("this."),
+            Self::ClosureDispatch => source.contains(".forEach"),
+            Self::EventEmitter => [
+                ".emit(",
+                ".fire(",
+                ".dispatchEvent(",
+                ".on(",
+                ".once(",
+                ".addListener(",
+            ]
+            .iter()
+            .any(|s| source.contains(s)),
+            Self::VueStore => [
+                "defineStore",
+                "createStore",
+                "actions",
+                "mutations",
+                "namespaced",
+            ]
+            .iter()
+            .any(|s| source.contains(s)),
+            Self::SocketIo => source.contains("socket.io"),
+            Self::JsxChild => source.contains("</") || source.contains("/>"),
+            Self::CeleryTask => source.contains('@') && source.contains("task"),
+        }
+    }
+}
+
 /// Context facade used by resolver helpers.
 ///
 /// Optional TypeScript methods become default trait methods. Production
@@ -141,14 +199,33 @@ pub struct FrameworkExtractionResult {
 pub trait ResolutionContext {
     fn get_nodes_in_file(&mut self, file_path: &str) -> Vec<Node>;
     fn get_nodes_by_name(&mut self, name: &str) -> Vec<Node>;
+    fn shared_nodes_by_name(&mut self, name: &str) -> std::sync::Arc<[Node]> {
+        self.get_nodes_by_name(name).into()
+    }
     fn get_nodes_by_qualified_name(&mut self, qualified_name: &str) -> Vec<Node>;
     fn get_nodes_by_kind(&mut self, kind: NodeKind) -> Vec<Node>;
     fn file_exists(&mut self, file_path: &str) -> bool;
     fn read_file(&mut self, file_path: &str) -> Option<String>;
+    fn read_matching_source(&mut self, path: &str, filter: SourceFilter) -> Option<String> {
+        self.read_file(path).filter(|source| filter.matches(source))
+    }
     fn get_project_root(&self) -> String;
     fn get_all_files(&mut self) -> Vec<String>;
+
+    /// Candidate files for passes that verify a JavaScript-family node before parsing.
+    fn javascript_candidate_files(&mut self) -> Vec<String> {
+        self.get_all_files()
+    }
+
     fn get_nodes_by_lower_name(&mut self, lower_name: &str) -> Vec<Node>;
     fn get_import_mappings(&mut self, file_path: &str, language: Language) -> Vec<ImportMapping>;
+    fn shared_import_mappings(
+        &mut self,
+        file_path: &str,
+        language: Language,
+    ) -> std::sync::Arc<[ImportMapping]> {
+        self.get_import_mappings(file_path, language).into()
+    }
 
     /// Member signatures are analyzed once per declaration in a resolution batch.
     fn get_member_receiver_type(&mut self, class: &Node, name: &str) -> Option<String> {

@@ -112,7 +112,8 @@ impl FileWatcher {
         // schedule_sync 开启新一轮（而不是沿用旧 epoch 立刻被判过期）。
         self.debounce_started_at = None;
 
-        let result = (self.sync_fn)();
+        let paths = self.pending_files.keys().cloned().collect::<Vec<_>>();
+        let result = (self.sync_fn)(&paths);
         let mut skipped_sync_retry_delay_ms = None;
         match result {
             Ok(result) if result.skipped => {

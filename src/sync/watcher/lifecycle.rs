@@ -30,6 +30,23 @@ impl FileWatcher {
     where
         F: FnMut() -> Result<SyncRunResult, WatchSyncError> + Send + 'static,
     {
+        let mut sync_fn = sync_fn;
+        Self::new_with_paths(project_root, move |_| sync_fn(), options)
+    }
+
+    /// Supply the debounced project-relative paths to the sync callback.
+    pub fn new_with_paths<F>(
+        project_root: impl Into<std::path::PathBuf>,
+        sync_fn: F,
+        options: WatchOptions,
+    ) -> Self
+    where
+        F: FnMut(&[String]) -> Result<SyncRunResult, WatchSyncError> + Send + 'static,
+    {
+        let project_root = project_root.into();
+        // FSEvents reports canonical paths (e.g. /private/var for /var).
+        #[cfg(target_os = "macos")]
+        let project_root = project_root.canonicalize().unwrap_or(project_root);
         let debounce_ms = options.debounce_ms.unwrap_or(2000);
         let min_sync_interval_ms =
             resolve_min_sync_interval_ms(options.min_sync_interval_ms, debounce_ms);
@@ -58,7 +75,7 @@ impl FileWatcher {
             stopped: false,
             ready: false,
             ignore_matcher: None,
-            project_root: project_root.into(),
+            project_root,
             debounce_ms,
             sync_fn: Box::new(sync_fn),
             on_sync_complete: options.on_sync_complete,

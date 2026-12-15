@@ -6,6 +6,7 @@
 
 - Parent projects now skip third-party Git submodules during indexing and watch, and syncing removes their previously indexed files.
 
+- Small edits in large Git projects sync faster in `rustcodegraph watch` by checking the reported files and doing less work to update cross-file references and framework links.
 
 
 ## [2.0.8] - 2026-12-12

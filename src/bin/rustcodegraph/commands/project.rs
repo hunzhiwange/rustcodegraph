@@ -90,7 +90,7 @@ pub(crate) fn command_sync(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let result = run_cli_sync(&project_root, !quiet)?;
+    let result = run_cli_sync(&project_root, !quiet, None)?;
     if !quiet {
         print_sync_summary(&result);
     }
@@ -112,18 +112,14 @@ pub(crate) fn command_watch(args: &[String]) -> Result<(), String> {
     let timing = resolved_watch_timing(&watch_options);
 
     let show_progress = !has_flag(args, "-q", "--quiet");
-    let sync_result = run_cli_sync(&project_root, show_progress)?;
-    rustcodegraph::debug_rss_pub("cmd:after startup sync");
-    print_sync_summary(&sync_result);
-
     let latest_auto_sync = Arc::new(Mutex::new(None::<rustcodegraph::SyncResult>));
     let sync_project_root = project_root.clone();
     let sync_latest_auto_sync = Arc::clone(&latest_auto_sync);
     let print_latest_auto_sync = Arc::clone(&latest_auto_sync);
-    let mut watcher = rustcodegraph::sync::watcher::FileWatcher::new(
+    let mut watcher = rustcodegraph::sync::watcher::FileWatcher::new_with_paths(
         &project_root,
-        move || {
-            let result = run_cli_sync(&sync_project_root, show_progress)
+        move |paths| {
+            let result = run_cli_sync(&sync_project_root, show_progress, Some(paths))
                 .map_err(rustcodegraph::sync::watcher::WatchSyncError::Other)?;
             let files_changed = result.files_added + result.files_modified + result.files_removed;
             if let Ok(mut slot) = sync_latest_auto_sync.lock() {
@@ -174,6 +170,11 @@ pub(crate) fn command_watch(args: &[String]) -> Result<(), String> {
     }
 
     startup.finish();
+    // Events arriving during the startup reconciliation stay in the native queue.
+    let sync_result = run_cli_sync(&project_root, show_progress, None)?;
+    rustcodegraph::debug_rss_pub("cmd:after startup sync");
+    print_sync_summary(&sync_result);
+
     println!(
         "Watching {} for changes (debounce {}ms, max wait {}ms, min interval {}ms). Press Ctrl-C to stop.",
         project_root.display(),

@@ -155,7 +155,7 @@ impl<'db> ReferenceResolver<'db> {
         mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
         batch_size: usize,
     ) -> ResolutionResult {
-        self.warm_caches();
+        let mut snapshot_version = None;
         let total = self
             .queries
             .get_unresolved_references_count()
@@ -184,7 +184,7 @@ impl<'db> ReferenceResolver<'db> {
                 .map(|(_, reference)| reference)
                 .collect::<Vec<_>>();
             let workers = std::thread::available_parallelism().map_or(1, usize::from);
-            let result = self.resolve_all_readonly_parallel(&batch, workers);
+            let result = self.resolve_parallel_batch(&batch, workers, &mut snapshot_version);
             let edges = self.create_edges(&result.resolved);
             let keys = result
                 .resolved

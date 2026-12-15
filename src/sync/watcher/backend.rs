@@ -47,6 +47,10 @@ impl NativeWatchHandle {
                 Ok(event) => {
                     // notify 一次事件可能携带多个路径；保留原始路径，归一化交给上层。
                     if let Ok(mut queue) = event_queue.lock() {
+                        if event.need_rescan() {
+                            // An empty path is a whole-project reconciliation request.
+                            queue.push(PathBuf::new());
+                        }
                         queue.extend(event.paths);
                     }
                 }

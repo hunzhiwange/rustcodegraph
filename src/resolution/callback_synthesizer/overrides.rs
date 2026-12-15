@@ -24,7 +24,7 @@ pub(super) fn flutter_build_edges(
     let mut edges = Vec::new();
     let mut seen = HashSet::new();
     for cls in queries
-        .get_nodes_by_kind(NodeKind::Class)
+        .classes_with_named_method("build")
         .unwrap_or_default()
     {
         let children = children_of_kind(queries, &cls.id, NodeKind::Method);
@@ -78,7 +78,7 @@ pub(super) fn cpp_override_edges(queries: &mut QueryBuilder) -> Vec<Edge> {
     let mut edges = Vec::new();
     let mut seen = HashSet::new();
     for cls in queries
-        .get_nodes_by_kind(NodeKind::Class)
+        .types_with_supertypes(NodeKind::Class)
         .unwrap_or_default()
     {
         let sub_methods = children_of_kind(queries, &cls.id, NodeKind::Method)
@@ -150,7 +150,7 @@ pub(super) fn interface_override_edges(queries: &mut QueryBuilder) -> Vec<Edge> 
     let mut edges = Vec::new();
     let mut seen = HashSet::new();
     for kind in [NodeKind::Class, NodeKind::Struct] {
-        for cls in queries.get_nodes_by_kind(kind).unwrap_or_default() {
+        for cls in queries.types_with_supertypes(kind).unwrap_or_default() {
             let impl_methods = children_of_kind(queries, &cls.id, NodeKind::Method)
                 .into_iter()
                 .filter(|node| iface_langs.contains(&node.language))
@@ -230,16 +230,14 @@ pub(super) fn kotlin_expect_actual_edges(queries: &mut QueryBuilder) -> Vec<Edge
     let mut edges = Vec::new();
     let mut seen = HashSet::new();
     let actuals = queries
-        .get_all_nodes()
+        .get_nodes_by_language(Language::Kotlin)
         .unwrap_or_default()
         .into_iter()
         .filter(|node| {
-            node.language == Language::Kotlin
-                && node
-                    .decorators
-                    .as_ref()
-                    .map(|d| d.iter().any(|x| x == "actual"))
-                    .unwrap_or(false)
+            node.decorators
+                .as_ref()
+                .map(|d| d.iter().any(|x| x == "actual"))
+                .unwrap_or(false)
         })
         .collect::<Vec<_>>();
     for actual in actuals {

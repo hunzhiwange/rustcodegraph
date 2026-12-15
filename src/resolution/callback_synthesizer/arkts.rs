@@ -108,10 +108,9 @@ pub(super) fn state_build_edges(
     ctx: &mut dyn ResolutionContext,
 ) -> Vec<Edge> {
     let structs: Vec<_> = queries
-        .get_nodes_by_kind(NodeKind::Struct)
+        .get_nodes_by_kind_and_language(NodeKind::Struct, Language::Arkts)
         .unwrap_or_default()
         .into_iter()
-        .filter(|n| n.language == Language::Arkts)
         .collect();
     if structs.is_empty() {
         return Vec::new();

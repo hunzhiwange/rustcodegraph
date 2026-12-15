@@ -6,6 +6,14 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
+use crate::resolution::{lru_cache::LruCache, types::SourceFilter};
+
+// Cache only the outcome of cheap source predicates. Nodes, edges and source
+// bodies remain batch-local. Equal SHA-256 hashes share evidence across paths.
+thread_local! {
+    static SOURCE_FILTERS: std::cell::RefCell<LruCache<String, u8>> =
+        std::cell::RefCell::new(LruCache::new(65_536));
+}
 
 /// 累计增量动态边合成回退到全量内存上下文时 load 的节点数。
 /// 用于观测增量同步的内存修复（OOM）：正常增量路径应按需查 DB（计数为 0）。
@@ -109,11 +117,47 @@ pub(super) fn dedupe_facade_persisted_edges(
     let Ok(conn) = open_facade_database(project_root) else {
         return 0;
     };
-    let Ok(conn) = crate::db::index::WalWriteWindow::new(conn, !full_rebuild) else {
+    let Ok(mut conn) = crate::db::index::WalWriteWindow::new(conn, !full_rebuild) else {
         return 0;
     };
-    let removed = conn
-        .execute(
+    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return 0;
+    };
+    let removed = deduplicate_edge_rows(&tx, full_rebuild)
+        .and_then(|count| {
+            tx.commit()?;
+            Ok(count)
+        })
+        .unwrap_or_default();
+    report_step(progress, "Finalizing index", "Closing edge database", 0, 0);
+    removed
+}
+
+// edges.id is AUTOINCREMENT. Persist the last reconciled ID in the same
+// transaction as the cleanup so interrupted batches are picked up on retry.
+fn deduplicate_edge_rows(
+    tx: &rusqlite::Transaction<'_>,
+    full_rebuild: bool,
+) -> rusqlite::Result<usize> {
+    let watermark = tx.query_row(
+        "SELECT CAST(value AS INTEGER) FROM project_metadata WHERE key = 'deduplicated_edge_id'",
+        [], |row| row.get::<_, i64>(0),
+    ).optional()?;
+    let removed = match watermark.filter(|_| !full_rebuild) {
+        // Some type targets have hundreds of thousands of incoming edges.
+        // Group outgoing edges of touched sources once, including older rows
+        // so duplicates crossing the watermark still retain the original ID.
+        Some(id) => tx.execute(
+            "DELETE FROM edges WHERE id > ?1 AND id NOT IN (
+                SELECT MIN(id) FROM edges WHERE source IN (
+                    SELECT source FROM edges NOT INDEXED WHERE id > ?1
+                )
+                GROUP BY source, target, kind, COALESCE(provenance, ''),
+                    CASE WHEN kind = 'calls' THEN '' ELSE COALESCE(metadata, '') END
+            )",
+            [id],
+        )?,
+        None => tx.execute(
             r#"
         DELETE FROM edges
         WHERE id NOT IN (
@@ -131,10 +175,14 @@ pub(super) fn dedupe_facade_persisted_edges(
         )
         "#,
             [],
-        )
-        .unwrap_or_default();
-    report_step(progress, "Finalizing index", "Closing edge database", 0, 0);
-    removed
+        )?,
+    };
+    tx.execute(
+        "INSERT OR REPLACE INTO project_metadata (key, value, updated_at)
+         SELECT 'deduplicated_edge_id', COALESCE(MAX(id), 0), ? FROM edges",
+        [now_ms()],
+    )?;
+    Ok(removed)
 }
 
 pub(super) fn synthesize_facade_dynamic_edges(
@@ -217,12 +265,35 @@ fn synthesize_facade_dynamic_edges_inner(
 struct DbBackedSynthesisContext {
     project_root: PathBuf,
     db: DatabaseConnection,
+    files: Vec<String>,
+    file_stats: HashMap<String, (FacadeFileStat, Option<bool>)>,
 }
 
 impl DbBackedSynthesisContext {
     fn open(project_root: &Path) -> Option<Self> {
-        let db = DatabaseConnection::open(facade_database_path(project_root)).ok()?;
+        let mut db = DatabaseConnection::open(facade_database_path(project_root)).ok()?;
+        let tracked =
+            open_facade_database(project_root).and_then(|conn| read_facade_file_stats(&conn));
+        let (files, file_stats) = match tracked {
+            Ok(stats) => {
+                let mut files: Vec<_> = stats.keys().cloned().collect();
+                files.sort_unstable();
+                (
+                    files,
+                    stats
+                        .into_iter()
+                        .map(|(path, stat)| (path, (stat, None)))
+                        .collect(),
+                )
+            }
+            Err(_) => (
+                QueryBuilder::new(db.get_db()).get_all_file_paths().ok()?,
+                HashMap::new(),
+            ),
+        };
         Some(Self {
+            files,
+            file_stats,
             project_root: project_root.to_path_buf(),
             db,
         })
@@ -257,10 +328,10 @@ impl ResolutionContext for DbBackedSynthesisContext {
     fn file_exists(&mut self, file_path: &str) -> bool {
         if self
             .queries()
-            .get_all_file_paths()
-            .unwrap_or_default()
-            .iter()
-            .any(|path| path == file_path)
+            .get_file_by_path(file_path)
+            .ok()
+            .flatten()
+            .is_some()
         {
             return true;
         }
@@ -271,12 +342,42 @@ impl ResolutionContext for DbBackedSynthesisContext {
         fs::read_to_string(self.project_root.join(file_path)).ok()
     }
 
+    fn read_matching_source(&mut self, path: &str, filter: SourceFilter) -> Option<String> {
+        let Some((stat, disk_matches_index)) = self.file_stats.get_mut(path) else {
+            return self.read_file(path).filter(|src| filter.matches(src));
+        };
+        let hash = &stat.content_hash;
+        let bit = 1u8 << filter as u8;
+        let known = SOURCE_FILTERS.with_borrow_mut(|cache| cache.get(hash));
+        if known.is_some_and(|mask| mask & bit == 0)
+            && *disk_matches_index
+                .get_or_insert_with(|| stat.matches_disk(&self.project_root.join(path)))
+        {
+            return None;
+        }
+        let source = fs::read_to_string(self.project_root.join(path)).ok()?;
+        let matches = if known.is_none() && hash_content(&source) == *hash {
+            let mask = SourceFilter::mask(&source);
+            SOURCE_FILTERS.with_borrow_mut(|cache| cache.set(hash.clone(), mask));
+            mask & bit != 0
+        } else {
+            filter.matches(&source)
+        };
+        matches.then_some(source)
+    }
+
     fn get_project_root(&self) -> String {
         self.project_root.to_string_lossy().into_owned()
     }
 
     fn get_all_files(&mut self) -> Vec<String> {
-        self.queries().get_all_file_paths().unwrap_or_default()
+        self.files.clone()
+    }
+
+    fn javascript_candidate_files(&mut self) -> Vec<String> {
+        self.queries()
+            .get_javascript_candidate_files()
+            .unwrap_or_else(|_| self.get_all_files())
     }
 
     fn get_nodes_by_lower_name(&mut self, lower_name: &str) -> Vec<Node> {
@@ -409,5 +510,80 @@ impl ResolutionContext for FacadeSynthesisContext {
             .filter(|entry| entry.file_type().map(|ty| ty.is_dir()).unwrap_or(false))
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_source_filter_follows_indexed_edits_and_unindexed_disk_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "rcg-source-filter-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.ts");
+        fs::write(&path, "export function f() {}").unwrap();
+        let mut graph = CodeGraph::init_sync(&dir).unwrap();
+        assert!(graph.index_all(Default::default()).success);
+        let mut ctx = DbBackedSynthesisContext::open(&dir).unwrap();
+        assert!(
+            ctx.read_matching_source("app.ts", SourceFilter::EventEmitter)
+                .is_none()
+        );
+        drop(ctx);
+        // A queued edit can already be visible on disk while the index still
+        // contains the old hash. Its old negative filter must not hide the event.
+        fs::write(&path, "export function f() { bus.emit('ready'); }").unwrap();
+        let mut ctx = DbBackedSynthesisContext::open(&dir).unwrap();
+        assert!(
+            ctx.read_matching_source("app.ts", SourceFilter::EventEmitter)
+                .is_some()
+        );
+        drop(ctx);
+        assert_eq!(graph.sync(Default::default()).files_modified, 1);
+        let mut ctx = DbBackedSynthesisContext::open(&dir).unwrap();
+        assert!(
+            ctx.read_matching_source("app.ts", SourceFilter::EventEmitter)
+                .is_some()
+        );
+        drop(ctx);
+        graph.close();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn incremental_cleanup_matches_full_grouping_and_keeps_the_first_edge() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT, provenance TEXT);
+            CREATE TABLE project_metadata (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER);
+            INSERT INTO edges(source,target,kind) VALUES ('a','b','calls'),('a','b','calls');").unwrap();
+        let tx = db.transaction().unwrap();
+        assert_eq!(deduplicate_edge_rows(&tx, false).unwrap(), 1);
+        tx.commit().unwrap();
+        db.execute_batch(
+            "INSERT INTO edges(source,target,kind,metadata,provenance) VALUES
+           ('a','b','calls','new metadata',''), ('a','b','calls',NULL,'heuristic'),
+           ('c','b','references',NULL,NULL), ('c','b','references','',''),
+           ('c','b','references','keep',NULL), ('c','b','references','keep',NULL)",
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        assert_eq!(deduplicate_edge_rows(&tx, false).unwrap(), 3);
+        tx.rollback().unwrap();
+        let tx = db.transaction().unwrap();
+        assert_eq!(deduplicate_edge_rows(&tx, false).unwrap(), 3);
+        assert_eq!(deduplicate_edge_rows(&tx, true).unwrap(), 0);
+        let ids: String = tx
+            .query_row(
+                "SELECT group_concat(id) FROM (SELECT id FROM edges ORDER BY id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ids, "1,4,5,7");
     }
 }

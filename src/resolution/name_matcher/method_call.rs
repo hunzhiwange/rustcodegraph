@@ -57,7 +57,7 @@ pub fn match_method_call(
         }
     }
 
-    for class_node in context.get_nodes_by_name(object_or_class) {
+    for class_node in context.shared_nodes_by_name(object_or_class).iter() {
         if !matches!(
             class_node.kind,
             NodeKind::Class | NodeKind::Struct | NodeKind::Interface
@@ -87,7 +87,7 @@ pub fn match_method_call(
     if capitalized_receiver != object_or_class {
         // 动态语言或 Pascal 风格里 receiver 变量名可能只是类型名的首字母小写版；
         // 这条低一点的置信度路径只在找到对应类型内方法时生效。
-        for class_node in context.get_nodes_by_name(&capitalized_receiver) {
+        for class_node in context.shared_nodes_by_name(&capitalized_receiver).iter() {
             if !matches!(
                 class_node.kind,
                 NodeKind::Class | NodeKind::Struct | NodeKind::Interface
@@ -114,15 +114,15 @@ pub fn match_method_call(
         }
     }
 
-    let methods = context
-        .get_nodes_by_name(method_name)
-        .into_iter()
+    let candidates = context.shared_nodes_by_name(method_name);
+    let methods = candidates
+        .iter()
         .filter(|node| node.kind == NodeKind::Method && node.name == method_name)
         .collect::<Vec<_>>();
     let same_language = methods
         .iter()
         .filter(|node| node.language == reference.language)
-        .cloned()
+        .copied()
         .collect::<Vec<_>>();
     let target_methods = if same_language.is_empty() {
         methods

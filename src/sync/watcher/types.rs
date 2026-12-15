@@ -65,7 +65,7 @@ in unwatched directories will not auto-sync. Raise the limit (e.g. `sudo sysctl 
 fs.inotify.max_user_watches=1048576`, persisted in /etc/sysctl.d) and restart, or run \
 `rustcodegraph sync` (or install git sync hooks) to refresh.";
 
-pub(super) type SyncFn = Box<dyn FnMut() -> Result<SyncRunResult, WatchSyncError> + Send>;
+pub(super) type SyncFn = Box<dyn FnMut(&[String]) -> Result<SyncRunResult, WatchSyncError> + Send>;
 pub type SyncCompleteCallback = Box<dyn Fn(&SyncRunResult) + Send + Sync>;
 pub type SyncErrorCallback = Box<dyn Fn(&WatchSyncError) + Send + Sync>;
 pub type DegradedCallback = Box<dyn Fn(&str) + Send + Sync>;

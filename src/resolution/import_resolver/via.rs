@@ -76,7 +76,7 @@ pub fn resolve_via_import(
         return Some(resolved(reference, &file_node.id, 0.9, ResolvedBy::Import));
     }
 
-    let imports = context.get_import_mappings(&reference.file_path, reference.language);
+    let imports = context.shared_import_mappings(&reference.file_path, reference.language);
     if imports.is_empty() && context.read_file(&reference.file_path).is_none() {
         return None;
     }
@@ -148,7 +148,7 @@ pub fn resolve_via_import(
         }
     }
 
-    for imp in imports {
+    for imp in imports.iter() {
         // 通用 JS/TS 等 import 绑定：本地名先解析到源文件，再按 default/named/
         // namespace 语义在导出链上找最终节点。
         if imp.local_name == reference.reference_name

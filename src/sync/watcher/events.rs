@@ -306,6 +306,10 @@ impl FileWatcher {
         if self.stopped {
             return;
         }
+        if path.as_os_str().is_empty() {
+            self.queue_pending_path(".");
+            return;
+        }
         // notify 在不同平台上可能给绝对路径，也可能给相对被监听目录的路径。
         let full = if path.is_absolute() {
             path.to_path_buf()
@@ -315,6 +319,27 @@ impl FileWatcher {
             self.project_root.join(path)
         };
         let rel = relative_posix(&self.project_root, &full);
+        if !self.is_always_ignored(&rel)
+            && matches!(
+                full.file_name().and_then(|s| s.to_str()),
+                Some(".gitignore" | ".gitmodules")
+            )
+        {
+            if self
+                .ignore_matcher
+                .as_ref()
+                .is_some_and(|matcher| matcher.is_submodule_path(&rel))
+            {
+                return;
+            }
+            // Visibility can change for files that received no event of their own.
+            self.ignore_matcher = Some(crate::extraction::index::build_scope_ignore(
+                &self.project_root,
+                None,
+            ));
+            self.queue_pending_path(".");
+            return;
+        }
         match fs::metadata(&full) {
             Ok(metadata) if metadata.is_dir() => {
                 self.handle_directory_event(&full);
@@ -350,6 +375,10 @@ impl FileWatcher {
 
         let ctx = context([("file", json!(rel))]);
         log_debug("File change detected", Some(&ctx));
+        self.queue_pending_path(rel);
+    }
+
+    fn queue_pending_path(&mut self, rel: &str) {
         if self.ready {
             let now = now_ms();
             let first_seen_ms = self
@@ -394,23 +423,7 @@ impl FileWatcher {
             "Deleted or unknown path detected; scheduling sync",
             Some(&ctx),
         );
-        if self.ready {
-            let now = now_ms();
-            let first_seen_ms = self
-                .pending_files
-                .get(rel)
-                .map(|info| info.first_seen_ms)
-                .unwrap_or(now);
-            self.pending_files.insert(
-                rel.to_owned(),
-                PendingInfo {
-                    first_seen_ms,
-                    last_seen_ms: now,
-                    indexing: false,
-                },
-            );
-        }
-        self.schedule_sync();
+        self.queue_pending_path(rel);
     }
 
     fn unwatch_deleted_subtree(&mut self, deleted: &Path) {

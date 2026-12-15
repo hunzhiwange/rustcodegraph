@@ -9,6 +9,7 @@
 //! alias/module 信息都汇聚在这里，供 `resolve` 子模块按阶段消费。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::db::queries::QueryBuilder;
 use crate::types::Node;
@@ -46,13 +47,13 @@ pub struct ReferenceResolver<'db> {
     member_types: HashMap<String, HashMap<String, String>>,
     node_cache: LruCache<String, Vec<Node>>,
     file_cache: LruCache<String, Option<String>>,
-    import_mapping_cache: LruCache<String, Vec<ImportMapping>>,
+    import_mapping_cache: LruCache<String, Arc<[ImportMapping]>>,
     re_export_cache: LruCache<String, Vec<ReExport>>,
-    name_cache: LruCache<String, Vec<Node>>,
+    name_cache: LruCache<String, Arc<[Node]>>,
     lower_name_cache: LruCache<String, Vec<Node>>,
     qualified_name_cache: LruCache<String, Vec<Node>>,
-    known_names: Option<HashSet<String>>,
-    known_files: Option<HashSet<String>>,
+    known_names: Option<Arc<HashSet<String>>>,
+    known_files: Option<Arc<HashSet<String>>>,
     caches_warmed: bool,
     project_aliases: Option<AliasMap>,
     project_aliases_loaded: bool,

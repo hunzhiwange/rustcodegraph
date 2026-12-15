@@ -69,8 +69,9 @@ pub(crate) fn synthesize_callback_edges_with_progress(
     report("Normalizing routes", 0, 0);
     // Framework post-extract hooks are not run by the native pipeline. Finalize
     // HTTP registration names here, after all files and routes are available.
-    for route in http_tier::normalize_routes(ctx) {
-        let _ = queries.update_node(&route);
+    let normalized_routes = http_tier::normalize_routes(ctx);
+    for route in &normalized_routes {
+        let _ = queries.update_node(route);
     }
     // 这两类 Go 边是结构修补：抽取器可能因为 receiver/type 分文件而漏 contains，
     // 或缺少显式 implements。它们先写入 DB，供后续启发式 pass 复用。
@@ -101,12 +102,16 @@ pub(crate) fn synthesize_callback_edges_with_progress(
             report("Dynamic dispatch", done, total);
         }};
     }
+    let mut callable_files = Vec::new();
     run_passes! {
         "ArkTS state" => all.extend(arkts::state_build_edges(queries, ctx)),
         "Erlang behaviours" => all.extend(erlang::behaviour_edges(queries, ctx)),
         "Terraform state" => all.extend(terraform::terraform_remote_state_edges(ctx)),
-        "Field callbacks" => all.extend(field_channel_edges(queries, ctx)),
-        "Closures" => all.extend(closure_collection_edges(queries, ctx)),
+        "Field callbacks" => {
+            callable_files.extend(queries.get_callable_file_paths().unwrap_or_default());
+            all.extend(field_channel_edges(queries, ctx, &callable_files));
+        },
+        "Closures" => all.extend(closure_collection_edges(queries, ctx, &callable_files)),
         "Event emitters" => all.extend(event_emitter_edges(ctx)),
         "Redux thunks" => all.extend(redux::redux_thunk_edges(ctx)),
         "RTK Query" => all.extend(redux::rtk_query_edges(ctx)),
@@ -118,7 +123,7 @@ pub(crate) fn synthesize_callback_edges_with_progress(
         "Laravel events" => all.extend(laravel_event::dispatch_edges(ctx)),
         "HTTP routes" => {
             let _ = queries.delete_http_dispatch_edges();
-            all.extend(http_tier::dispatch_edges(ctx));
+            all.extend(http_tier::dispatch_edges(ctx, &normalized_routes));
         },
         "Message queues" => {
             let _ = queries.delete_queue_dispatch_edges();

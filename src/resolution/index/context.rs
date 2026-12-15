@@ -42,11 +42,19 @@ impl<'db> ResolutionContext for ReferenceResolver<'db> {
     }
 
     fn get_nodes_by_name(&mut self, name: &str) -> Vec<Node> {
+        self.shared_nodes_by_name(name).to_vec()
+    }
+
+    fn shared_nodes_by_name(&mut self, name: &str) -> std::sync::Arc<[Node]> {
         let key = name.to_string();
         if let Some(cached) = self.name_cache.get(&key) {
             return cached;
         }
-        let result = self.queries.get_nodes_by_name(name).unwrap_or_default();
+        let result: std::sync::Arc<[Node]> = self
+            .queries
+            .get_nodes_by_name(name)
+            .unwrap_or_default()
+            .into();
         self.name_cache.set(key, result.clone());
         result
     }
@@ -146,15 +154,23 @@ impl<'db> ResolutionContext for ReferenceResolver<'db> {
     }
 
     fn get_import_mappings(&mut self, file_path: &str, language: Language) -> Vec<ImportMapping> {
+        self.shared_import_mappings(file_path, language).to_vec()
+    }
+
+    fn shared_import_mappings(
+        &mut self,
+        file_path: &str,
+        language: Language,
+    ) -> std::sync::Arc<[ImportMapping]> {
         let key = file_path.to_string();
         if let Some(cached) = self.import_mapping_cache.get(&key) {
             return cached;
         }
-        let Some(content) = self.read_file(file_path) else {
-            self.import_mapping_cache.set(key, Vec::new());
-            return Vec::new();
-        };
-        let mappings = extract_import_mappings(file_path, &content, language);
+        let mappings: std::sync::Arc<[ImportMapping]> = self
+            .read_file(file_path)
+            .map(|content| extract_import_mappings(file_path, &content, language))
+            .unwrap_or_default()
+            .into();
         self.import_mapping_cache.set(key, mappings.clone());
         mappings
     }

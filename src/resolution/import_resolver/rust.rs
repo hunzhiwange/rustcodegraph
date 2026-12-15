@@ -73,8 +73,10 @@ pub(super) fn resolve_rust_imported_reference(
     // 再在对应文件中找叶子符号。
     for imp in imports {
         let matches_bare = imp.local_name == reference.reference_name;
-        let scoped_prefix = format!("{}::", imp.local_name);
-        let scoped_tail = reference.reference_name.strip_prefix(&scoped_prefix);
+        let scoped_tail = reference
+            .reference_name
+            .strip_prefix(&imp.local_name)
+            .and_then(|rest| rest.strip_prefix("::"));
         if !matches_bare && scoped_tail.is_none() {
             continue;
         }
@@ -276,6 +278,11 @@ fn cfg_module_candidates(
         resolve_rust_module_file(name, from_file, context)?
     };
     let source = context.read_file(&declaring_file)?;
+    // Only the two literal attribute prefixes below can activate this rule.
+    // Ordinary scoped references need no second parse of their declaring file.
+    if !source.contains("#[path") || !source.contains("#[cfg(") {
+        return None;
+    }
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())

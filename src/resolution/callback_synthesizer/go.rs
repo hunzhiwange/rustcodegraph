@@ -29,12 +29,9 @@ pub(super) fn go_cross_file_method_contains_edges(queries: &mut QueryBuilder) ->
     ]);
     let dir_of = |p: &str| p.rsplit_once('/').map(|(d, _)| d).unwrap_or("").to_string();
     for method in queries
-        .get_nodes_by_kind(NodeKind::Method)
+        .get_nodes_by_kind_and_language(NodeKind::Method, Language::Go)
         .unwrap_or_default()
     {
-        if method.language != Language::Go {
-            continue;
-        }
         let Some((receiver, _)) = method.qualified_name.rsplit_once("::") else {
             continue;
         };
@@ -88,22 +85,18 @@ pub(super) fn go_implements_edges(
             .collect()
     };
     let go_structs = queries
-        .get_nodes_by_kind(NodeKind::Struct)
+        .get_nodes_by_kind_and_language(NodeKind::Struct, Language::Go)
         .unwrap_or_default()
         .into_iter()
-        .filter(|node| node.language == Language::Go)
         .collect::<Vec<_>>();
     let mut struct_methods = HashMap::new();
     for node in &go_structs {
         struct_methods.insert(node.id.clone(), method_names(queries, &node.id));
     }
     for iface in queries
-        .get_nodes_by_kind(NodeKind::Interface)
+        .get_nodes_by_kind_and_language(NodeKind::Interface, Language::Go)
         .unwrap_or_default()
     {
-        if iface.language != Language::Go {
-            continue;
-        }
         let Some(want) = method_names(queries, &iface.id) else {
             continue;
         };

@@ -90,18 +90,6 @@ pub(super) fn enclosing_fn(nodes_in_file: &[Node], line: u64) -> Option<Node> {
         .cloned()
 }
 
-pub(super) fn method_and_function_nodes(queries: &mut QueryBuilder) -> Vec<Node> {
-    let mut nodes = queries
-        .get_nodes_by_kind(NodeKind::Method)
-        .unwrap_or_default();
-    nodes.extend(
-        queries
-            .get_nodes_by_kind(NodeKind::Function)
-            .unwrap_or_default(),
-    );
-    nodes
-}
-
 pub(super) fn children_of_kind(queries: &mut QueryBuilder, id: &str, kind: NodeKind) -> Vec<Node> {
     queries
         .get_outgoing_edges(id, Some(vec![EdgeKind::Contains]), None)

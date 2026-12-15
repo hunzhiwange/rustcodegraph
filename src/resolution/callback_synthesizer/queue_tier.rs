@@ -222,6 +222,22 @@ fn collect(ctx: &mut dyn ResolutionContext) -> HashMap<String, File> {
             }
         }
     }
+    let imports_by_file: HashMap<_, _> = selected
+        .iter()
+        .filter_map(|file| {
+            let imports = ctx.get_import_mappings(file, language(file)?);
+            Some((file.clone(), imports))
+        })
+        .collect();
+    // Both queue constructors and workers require an explicit package import.
+    if !imports_by_file
+        .values()
+        .flatten()
+        .any(|i| matches!(i.source.as_str(), "bull" | "bullmq"))
+    {
+        return files;
+    }
+    let mut imports_by_file = imports_by_file;
     for file in paths.into_iter().filter(|f| selected.contains(f)) {
         let lang = if file.ends_with(".ts") || file.ends_with(".tsx") {
             Language::TypeScript
@@ -244,7 +260,7 @@ fn collect(ctx: &mut dyn ResolutionContext) -> HashMap<String, File> {
         let Some(tree) = parser.parse(&source, None) else {
             continue;
         };
-        let imports = ctx.get_import_mappings(&file, lang);
+        let imports = imports_by_file.remove(&file).unwrap_or_default();
         let root = tree.root_node;
         let constructors: HashSet<_> = imports
             .iter()

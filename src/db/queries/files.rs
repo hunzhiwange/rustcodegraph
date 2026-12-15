@@ -96,16 +96,25 @@ impl<'db> QueryBuilder<'db> {
             .collect())
     }
 
+    pub(crate) fn get_javascript_candidate_files(&mut self) -> SqliteResult<Vec<String>> {
+        // Nodes can carry a different language than their containing file.
+        let mut stmt = self.db.prepare(
+            "SELECT path FROM files WHERE path IN (
+                SELECT file_path FROM nodes WHERE language IN ('javascript','typescript','jsx','tsx')
+             ) ORDER BY path",
+        )?;
+        stmt.all(SqliteParams::none())?
+            .iter()
+            .map(|row| row_string(row, "path"))
+            .collect()
+    }
+
     pub fn get_all_file_paths(&mut self) -> SqliteResult<Vec<String>> {
         let stmt = Self::prepare_cached(
             self.db,
             &mut self.stmts.get_all_file_paths,
             "SELECT path FROM files ORDER BY path",
         )?;
-        Ok(stmt
-            .all(SqliteParams::none())?
-            .into_iter()
-            .filter_map(|row| row_string(&row, "path").ok())
-            .collect())
+        stmt.text_column("path")
     }
 }

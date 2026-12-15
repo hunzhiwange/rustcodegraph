@@ -3,6 +3,7 @@
 //! Only actual Python decorator syntax registers a target. This stage creates
 //! no graph nodes or edges; dispatch consumes the table in a separate pass.
 //! Dispatch follows local/import bindings rather than upstream global-name fallback.
+use crate::resolution::types::SourceFilter;
 use crate::{
     types::{Language, Node, NodeKind},
     web_tree_sitter::{Language as Grammar, Parser},
@@ -154,16 +155,27 @@ pub(super) fn dispatch_edges(
     parser.set_language(Some(grammar));
     let mut files = HashMap::new();
     let mut registry = TaskRegistry::default();
-    for file in ctx
+    let python_files: Vec<_> = ctx
         .get_all_files()
         .into_iter()
         .filter(|f| f.ends_with(".py"))
-    {
+        .collect();
+    // Only Python decorators ending in task/shared_task can register a target.
+    // Projects with no registrations need no dispatch ASTs.
+    for file in &python_files {
+        if let Some(source) = ctx.read_matching_source(file, SourceFilter::CeleryTask) {
+            let nodes = ctx.get_nodes_in_file(file);
+            registry.register(file, &source, &nodes);
+        }
+    }
+    if registry.files.values().all(Vec::is_empty) {
+        return vec![];
+    }
+    for file in python_files {
         let Some(source) = ctx.read_file(&file) else {
             continue;
         };
         let nodes = ctx.get_nodes_in_file(&file);
-        registry.register(&file, &source, &nodes);
         if let Some(tree) = parser.parse(&source, None) {
             files.insert(file, (tree.root_node, nodes));
         }

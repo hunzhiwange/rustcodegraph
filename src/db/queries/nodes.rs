@@ -379,6 +379,43 @@ impl<'db> QueryBuilder<'db> {
         )
     }
 
+    pub(crate) fn get_nodes_by_kind_and_language(
+        &mut self,
+        kind: NodeKind,
+        language: Language,
+    ) -> SqliteResult<Vec<Node>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT * FROM nodes WHERE language = ? AND kind = ? ORDER BY rowid")?;
+        map_rows(
+            stmt.all(positional(vec![
+                db_enum_string(&language, "language")?,
+                db_enum_string(&kind, "kind")?,
+            ]))?,
+            row_to_node,
+        )
+    }
+
+    pub(crate) fn classes_with_named_method(&mut self, name: &str) -> SqliteResult<Vec<Node>> {
+        let mut stmt = self.db.prepare(
+            "SELECT * FROM nodes WHERE kind = 'class' AND id IN
+            (SELECT e.source FROM nodes m CROSS JOIN edges e ON e.target = m.id
+             WHERE m.name = ? AND m.kind = 'method' AND e.kind = 'contains') ORDER BY rowid",
+        )?;
+        map_rows(stmt.all(positional(vec![name]))?, row_to_node)
+    }
+
+    pub(crate) fn types_with_supertypes(&mut self, kind: NodeKind) -> SqliteResult<Vec<Node>> {
+        let mut stmt = self.db.prepare(
+            "SELECT * FROM nodes WHERE kind = ? AND id IN
+            (SELECT source FROM edges WHERE kind IN ('implements', 'extends')) ORDER BY rowid",
+        )?;
+        map_rows(
+            stmt.all(positional(vec![db_enum_string(&kind, "kind")?]))?,
+            row_to_node,
+        )
+    }
+
     /// Stream every node of a kind one at a time.
     ///
     /// The concrete backend will own the statement cursor. The facade keeps the
@@ -393,6 +430,22 @@ impl<'db> QueryBuilder<'db> {
             row_to_node,
         )?;
         Ok(Box::new(nodes.into_iter().map(Ok)))
+    }
+
+    pub(crate) fn get_callable_file_paths(&mut self) -> SqliteResult<Vec<String>> {
+        let mut stmt = self.db.prepare("SELECT DISTINCT file_path FROM nodes WHERE kind IN ('function','method') ORDER BY file_path")?;
+        stmt.all(SqliteParams::none())?
+            .iter()
+            .map(|row| row_string(row, "file_path"))
+            .collect()
+    }
+
+    pub(crate) fn get_nodes_by_language(&mut self, language: Language) -> SqliteResult<Vec<Node>> {
+        let mut stmt = self.db.prepare("SELECT * FROM nodes WHERE language = ?")?;
+        map_rows(
+            stmt.all(positional(vec![db_enum_string(&language, "language")?]))?,
+            row_to_node,
+        )
     }
 
     /// Get all nodes in the database.
@@ -440,10 +493,6 @@ impl<'db> QueryBuilder<'db> {
             &mut self.stmts.get_all_node_names,
             "SELECT DISTINCT name FROM nodes",
         )?;
-        Ok(stmt
-            .all(SqliteParams::none())?
-            .into_iter()
-            .filter_map(|row| row_string(&row, "name").ok())
-            .collect())
+        stmt.text_column("name")
     }
 }

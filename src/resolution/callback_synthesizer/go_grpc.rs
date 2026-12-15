@@ -16,10 +16,9 @@ use super::go::go_receiver_from_qualified_name;
 pub(super) fn go_grpc_stub_impl_edges(queries: &mut QueryBuilder) -> Vec<Edge> {
     // 先按方法名收集非生成文件中的实现；同一语义位置去重，避免重复抽取节点。
     let methods = queries
-        .get_nodes_by_kind(NodeKind::Method)
+        .get_nodes_by_kind_and_language(NodeKind::Method, Language::Go)
         .unwrap_or_default()
         .into_iter()
-        .filter(|node| node.language == Language::Go)
         .collect::<Vec<_>>();
     let mut impls_by_name: HashMap<String, Vec<Node>> = HashMap::new();
     for method in &methods {

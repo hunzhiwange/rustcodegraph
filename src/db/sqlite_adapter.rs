@@ -240,6 +240,15 @@ pub trait SqliteStatement {
     fn get(&mut self, params: SqliteParams) -> SqliteResult<Option<SqliteRow>>;
     fn all(&mut self, params: SqliteParams) -> SqliteResult<Vec<SqliteRow>>;
 
+    /// Read a single text column without building a map for every row.
+    fn text_column(&mut self, name: &str) -> SqliteResult<Vec<String>> {
+        Ok(self
+            .all(SqliteParams::none())?
+            .into_iter()
+            .filter_map(|mut row| row.remove(name)?.into_string_lossy())
+            .collect())
+    }
+
     /// Lazily yields rows one at a time for unbounded scans.
     fn iterate<'stmt>(
         &'stmt mut self,
@@ -335,7 +344,10 @@ impl SqliteDatabase for RusqliteDatabase {
         // 先让 rusqlite 编译一次 SQL，提前暴露语法错误；实际执行时再重新
         // prepare，以便 statement 可以独立持有 SQL 而不用借用 connection。
         with_connection(&self.connection, |connection| {
-            connection.prepare(sql).map(|_| ()).map_err(sqlite_error)
+            connection
+                .prepare_cached(sql)
+                .map(|_| ())
+                .map_err(sqlite_error)
         })?;
         Ok(Box::new(RusqliteStatement::new(
             Rc::clone(&self.connection),
@@ -402,7 +414,7 @@ impl SqliteDatabase for RusqliteDatabase {
 impl SqliteStatement for RusqliteStatement {
     fn run(&mut self, params: SqliteParams) -> SqliteResult<RunResult> {
         with_connection(&self.connection, |connection| {
-            let mut statement = connection.prepare(&self.sql).map_err(sqlite_error)?;
+            let mut statement = connection.prepare_cached(&self.sql).map_err(sqlite_error)?;
             let values = bind_values(&statement, params)?;
             let changes = statement
                 .execute(params_from_iter(values.iter()))
@@ -416,7 +428,7 @@ impl SqliteStatement for RusqliteStatement {
 
     fn get(&mut self, params: SqliteParams) -> SqliteResult<Option<SqliteRow>> {
         with_connection(&self.connection, |connection| {
-            let mut statement = connection.prepare(&self.sql).map_err(sqlite_error)?;
+            let mut statement = connection.prepare_cached(&self.sql).map_err(sqlite_error)?;
             let values = bind_values(&statement, params)?;
             let mut rows = statement
                 .query(params_from_iter(values.iter()))
@@ -430,7 +442,7 @@ impl SqliteStatement for RusqliteStatement {
 
     fn all(&mut self, params: SqliteParams) -> SqliteResult<Vec<SqliteRow>> {
         with_connection(&self.connection, |connection| {
-            let mut statement = connection.prepare(&self.sql).map_err(sqlite_error)?;
+            let mut statement = connection.prepare_cached(&self.sql).map_err(sqlite_error)?;
             let values = bind_values(&statement, params)?;
             let mut rows = statement
                 .query(params_from_iter(values.iter()))
@@ -440,6 +452,23 @@ impl SqliteStatement for RusqliteStatement {
                 output.push(row_to_map(row)?);
             }
             Ok(output)
+        })
+    }
+
+    fn text_column(&mut self, name: &str) -> SqliteResult<Vec<String>> {
+        with_connection(&self.connection, |connection| {
+            let mut stmt = connection.prepare_cached(&self.sql).map_err(sqlite_error)?;
+            let idx = stmt.column_index(name).map_err(sqlite_error)?;
+            let mut rows = stmt.query([]).map_err(sqlite_error)?;
+            let mut values = Vec::new();
+            while let Some(row) = rows.next().map_err(sqlite_error)? {
+                if let Some(value) =
+                    value_ref_to_sqlite(row.get_ref(idx).map_err(sqlite_error)?).into_string_lossy()
+                {
+                    values.push(value);
+                }
+            }
+            Ok(values)
         })
     }
 
@@ -454,7 +483,11 @@ impl SqliteStatement for RusqliteStatement {
 
 impl ToSql for SqliteValue {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Owned(sqlite_value_to_rusqlite(self.clone())))
+        match self {
+            SqliteValue::Text(value) => value.to_sql(),
+            SqliteValue::Blob(value) => value.to_sql(),
+            value => Ok(ToSqlOutput::Owned(sqlite_value_to_rusqlite(value.clone()))),
+        }
     }
 }
 
@@ -515,7 +548,7 @@ fn row_to_map(row: &rusqlite::Row<'_>) -> SqliteResult<SqliteRow> {
     // 查询层按列名读取，所以这里保留 SQL alias；复杂查询务必给计算列起
     // 稳定别名，否则 row_to_* 会报缺列。
     let statement = row.as_ref();
-    let mut output = HashMap::new();
+    let mut output = HashMap::with_capacity(statement.column_count());
     for index in 0..statement.column_count() {
         let name = statement
             .column_name(index)

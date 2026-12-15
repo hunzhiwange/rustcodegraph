@@ -218,9 +218,9 @@ fn watch_cli_auto_syncs_new_files_until_interrupted() {
 
     assert!(startup.contains("Synced 0 changed file(s)"), "{startup}");
     assert!(startup.contains("Watching"), "{startup}");
+    watch.wait_for_progress("Starting watcher");
     watch.wait_for_progress("Scanning changes");
     watch.wait_for_progress("Finalizing index  Closing database");
-    watch.wait_for_progress("Starting watcher");
 
     fs::write(
         fixture.path().join("added.ts"),
@@ -396,4 +396,86 @@ fn drain_receiver(rx: &Receiver<String>) -> String {
         out.push('\n');
     }
     out
+}
+
+#[test]
+fn watch_git_batch_checks_only_the_notified_file_and_recovers_directory_removals() {
+    let fixture = Fixture::new();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(fixture.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let sub = fixture.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("extra.ts"), "export function extra() {}").unwrap();
+    let mut watch = WatchChild::spawn(fixture.path());
+    watch.wait_for_stdout("Press Ctrl-C to stop.", 10_000);
+    fs::write(
+        fixture.path().join("auth.ts"),
+        "export function changed() {}",
+    )
+    .unwrap();
+    watch.wait_for_stdout("1 modified", 10_000);
+    watch.wait_for_progress("Checking notified files  1/1");
+    fs::rename(&sub, fixture.path().join("renamed")).unwrap();
+    watch.wait_for_stdout("1 removed", 10_000);
+    let db =
+        rusqlite::Connection::open(fixture.path().join(".rustcodegraph/rustcodegraph.db")).unwrap();
+    let paths = db
+        .prepare("SELECT path FROM files ORDER BY path")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(paths, ["auth.ts", "renamed/extra.ts"]);
+
+    fs::write(fixture.path().join(".gitignore"), "renamed/\n").unwrap();
+    watch.wait_for_stdout("1 removed", 10_000);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn watch_batch_restores_cross_file_imports_like_a_full_rebuild() {
+    let fixture = Fixture::new();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(fixture.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        fixture.path().join("main.nix"),
+        "{ package = import ./pkg.nix; }",
+    )
+    .unwrap();
+    let package = fixture.path().join("pkg.nix");
+    fs::write(&package, "{}").unwrap();
+    let mut graph = CodeGraph::open_sync(fixture.path()).unwrap();
+    assert!(graph.index_all(Default::default()).success);
+    fs::write(package, "{ updated = true; }").unwrap();
+    let result = graph
+        .sync_watch_batch_with_progress(&["pkg.nix".into()], |_| {})
+        .unwrap();
+    assert_eq!((result.files_checked, result.files_modified), (1, 1));
+    let imports = || {
+        let db = rusqlite::Connection::open(fixture.path().join(".rustcodegraph/rustcodegraph.db"))
+            .unwrap();
+        db.prepare("SELECT s.file_path,t.file_path FROM edges e JOIN nodes s ON e.source=s.id JOIN nodes t ON e.target=t.id WHERE e.kind='imports' ORDER BY 1,2").unwrap()
+          .query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap()
+    };
+    let incremental = imports();
+    assert!(incremental.contains(&("main.nix".into(), "pkg.nix".into())));
+    assert!(graph.index_all(Default::default()).success);
+    assert_eq!(incremental, imports());
 }

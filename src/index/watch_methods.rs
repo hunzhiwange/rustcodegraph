@@ -16,14 +16,19 @@ impl CodeGraph {
         let min_sync_interval_ms = options.min_sync_interval_ms;
         let root = self.project_root.clone();
         let sync_root = root.clone();
-        let watcher = Arc::new(StdMutex::new(RuntimeFileWatcher::new(
+        let mut first_batch = true;
+        let watcher = Arc::new(StdMutex::new(RuntimeFileWatcher::new_with_paths(
             &root,
-            move || {
+            move |paths| {
                 // watcher 回调只返回汇总结果，具体增量清理和重建仍交给 sync 管线。
                 // 如果 sync 管线报告 recoverable skipped，这里转成 watcher 能识别的
                 // skipped 标志，让 watcher 保留 pending、保持 active、稍后重试，而
                 // 不是把跳过当成正常完成。
-                let result = sync_facade_database(&sync_root, Instant::now(), None);
+                // Library watchers have no CLI startup reconciliation.
+                let result =
+                    sync_watch_batch(&sync_root, if first_batch { &[] } else { paths }, None)
+                        .map_err(crate::sync::watcher::WatchSyncError::Other)?;
+                first_batch = false;
                 let files_changed =
                     result.files_added + result.files_modified + result.files_removed;
                 Ok(SyncRunResult {

@@ -47,37 +47,30 @@ fn family(lang: &str) -> Option<&'static str> {
 pub(super) fn apply_language_gate(candidates: Vec<Node>, reference: &UnresolvedRef) -> Vec<Node> {
     // 普通引用必须留在同一语言家族；imports 允许指向 Unknown，但不允许 web/JVM
     // 等已知家族互串，防止同名符号跨生态误连。
+    candidates
+        .into_iter()
+        .filter(|node| language_allowed(node, reference))
+        .collect()
+}
+
+pub(super) fn language_allowed(node: &Node, reference: &UnresolvedRef) -> bool {
     match reference.reference_kind {
-        ReferenceKind::References | ReferenceKind::FunctionRef => candidates
-            .into_iter()
-            .filter(|node| same_language_family(node.language, reference.language))
-            .collect(),
-        ReferenceKind::Imports => candidates
-            .into_iter()
-            .filter(|node| !crosses_known_family(node.language, reference.language))
-            .collect(),
-        _ => candidates,
+        ReferenceKind::References | ReferenceKind::FunctionRef => {
+            same_language_family(node.language, reference.language)
+        }
+        ReferenceKind::Imports => !crosses_known_family(node.language, reference.language),
+        _ => true,
     }
 }
 
 pub(super) fn compute_path_proximity(file_path1: &str, file_path2: &str) -> i32 {
-    // 路径前缀相同越多，说明符号越可能属于同一模块；分值封顶是为了不压过
-    // 语言和引用 kind 这类更强信号。
-    let dir1 = file_path1.split('/').collect::<Vec<_>>();
-    let dir2 = file_path2.split('/').collect::<Vec<_>>();
-    let max = dir1
-        .len()
-        .saturating_sub(1)
-        .min(dir2.len().saturating_sub(1));
-    let mut shared = 0;
-    for i in 0..max {
-        if dir1[i] == dir2[i] {
-            shared += 1;
-        } else {
-            break;
-        }
-    }
-    (shared * 15).min(80)
+    let mut left = file_path1.split('/');
+    let mut right = file_path2.split('/');
+    // Drop each basename, then compare at most six directory components.
+    left.next_back();
+    right.next_back();
+    let shared = left.zip(right).take(6).take_while(|(a, b)| a == b).count();
+    ((shared * 15) as i32).min(80)
 }
 
 pub(super) fn split_chain_shape(value: &str) -> Option<(&str, &str)> {

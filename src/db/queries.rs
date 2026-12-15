@@ -381,6 +381,14 @@ impl<'db> QueryBuilder<'db> {
     pub(crate) fn parallel_read_path(&self) -> Option<std::path::PathBuf> {
         self.db.parallel_read_path()
     }
+    pub(crate) fn data_version(&mut self) -> Option<i64> {
+        self.db
+            .pragma("data_version", None)
+            .ok()
+            .flatten()?
+            .as_i64()
+    }
+
     pub(crate) fn resolution_read_window(&mut self, begin: bool) -> bool {
         self.db
             .exec(if begin { "BEGIN IMMEDIATE" } else { "ROLLBACK" })

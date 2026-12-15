@@ -42,10 +42,24 @@ pub(super) fn with_progress<'a, I: ExactSizeIterator + 'a>(
     })
 }
 
+pub(super) fn language_requires_project_sources(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Terraform
+            | Language::Solidity
+            | Language::Erlang
+            | Language::Vbnet
+            | Language::Cobol
+            | Language::Cfml
+            | Language::Arkts
+    )
+}
+
 pub(super) fn index_facade_changed_files(
     project_root: &Path,
     started: Instant,
     changes: &ChangedFiles,
+    sources: &[String],
     progress: IndexProgressCallback<'_>,
 ) -> IndexResult {
     let mut selected_paths = HashSet::new();
@@ -54,7 +68,6 @@ pub(super) fn index_facade_changed_files(
     selected_paths.extend(changes.removed.iter().cloned());
     // CUDA and Metal reuse C++ references. Header replacement consumes incoming edges;
     // requeue the C/C++ sources to restore imports/calls from unchanged callers.
-    let sources = existing_source_files(project_root);
     let is_gpu_source = |path: &str| {
         Path::new(path)
             .extension()
@@ -75,112 +88,35 @@ pub(super) fn index_facade_changed_files(
     {
         selected_paths.extend(
             sources
-                .into_iter()
-                .filter(|path| matches!(detect_language(path, None), Language::C | Language::Cpp)),
+                .iter()
+                .filter(|path| matches!(detect_language(path, None), Language::C | Language::Cpp))
+                .cloned(),
         );
     }
-    // Terraform lookup depends on the whole module directory, local-module sources,
-    // provider ancestors and component names. A new/renamed declaration can also
-    // invalidate a previously unique match with no incoming edge to follow.
-    // Requeue Terraform sources together, leaving other languages incremental.
-    if selected_paths
+    // These resolvers consume references across files or synthesize edges
+    // between unchanged nodes. Re-extract their language set on any change.
+    let affected_languages: HashSet<_> = selected_paths
         .iter()
-        .any(|path| detect_language(path, None) == Language::Terraform)
-    {
+        .map(|p| detect_language(p, None))
+        .filter(|lang| language_requires_project_sources(*lang))
+        .collect();
+    if !affected_languages.is_empty() {
         selected_paths.extend(
-            existing_source_files(project_root)
-                .into_iter()
-                .filter(|path| detect_language(path, None) == Language::Terraform),
-        );
-    }
-    // Solidity imports and inherited members can resolve through multiple files.
-    // Replacing a declaration removes incoming edges whose references have already
-    // left the pending queue. Re-extract the Solidity source set so those references
-    // are restored, including previously unresolved/ambiguous matches.
-    if selected_paths
-        .iter()
-        .any(|path| detect_language(path, None) == Language::Solidity)
-    {
-        selected_paths.extend(
-            existing_source_files(project_root)
-                .into_iter()
-                .filter(|path| detect_language(path, None) == Language::Solidity),
-        );
-    }
-    // Erlang module/arity lookup and behaviour dispatch depend on declarations
-    // across files. Resolved references have left the pending queue; replacing a
-    // target drops their edges, while deleting a contract can leave a synthesized
-    // caller -> implementation edge behind. Re-extract Erlang sources together
-    // to restore references and invalidate dispatch, including added candidates.
-    if selected_paths
-        .iter()
-        .any(|path| detect_language(path, None) == Language::Erlang)
-    {
-        selected_paths.extend(
-            existing_source_files(project_root)
-                .into_iter()
-                .filter(|path| detect_language(path, None) == Language::Erlang),
-        );
-    }
-    // VB.NET imports, aliases and case-insensitive member lookup depend on the
-    // current declaration set. Restore consumed references when a target changes
-    // or reappears, including matches that were previously missing or ambiguous.
-    if selected_paths
-        .iter()
-        .any(|path| detect_language(path, None) == Language::Vbnet)
-    {
-        selected_paths.extend(
-            existing_source_files(project_root)
-                .into_iter()
-                .filter(|path| detect_language(path, None) == Language::Vbnet),
-        );
-    }
-    // COBOL CALL and COPY depend on the complete program/copybook candidate set.
-    // Requeue consumed references after target replacement and invalidate old
-    // unique matches when another candidate appears; other languages stay incremental.
-    if selected_paths
-        .iter()
-        .any(|path| detect_language(path, None) == Language::Cobol)
-    {
-        selected_paths.extend(
-            existing_source_files(project_root)
-                .into_iter()
-                .filter(|path| detect_language(path, None) == Language::Cobol),
-        );
-    }
-    // CFML component paths, chained calls and template includes depend on the
-    // current candidate set. Re-extract callers whose resolved references have
-    // left the queue, also invalidating unique matches when candidates are added.
-    if selected_paths
-        .iter()
-        .any(|path| detect_language(path, None) == Language::Cfml)
-    {
-        selected_paths.extend(
-            existing_source_files(project_root)
-                .into_iter()
-                .filter(|path| detect_language(path, None) == Language::Cfml),
-        );
-    }
-    // ArkTS imports and component instantiations consume pending references.
-    // Requeue ArkTS callers when declarations change or return, and rebuild
-    // state/render synthesis from the same current source set as a full index.
-    if selected_paths
-        .iter()
-        .any(|path| detect_language(path, None) == Language::Arkts)
-    {
-        selected_paths.extend(
-            existing_source_files(project_root)
-                .into_iter()
-                .filter(|path| detect_language(path, None) == Language::Arkts),
+            sources
+                .iter()
+                .filter(|p| affected_languages.contains(&detect_language(p, None)))
+                .cloned(),
         );
     }
     // Replacing a target removes its incoming edges. Resolved references are no
     // longer queued, so re-extract Nix importers before that wiring is deleted.
     // Scope this to static Nix file imports; unrelated languages stay incremental.
+    let before_importers = selected_paths.len();
     if let Ok(conn) = open_facade_database(project_root)
         && let Ok(mut stmt) = conn.prepare(
-            "SELECT DISTINCT s.file_path FROM edges e
-             JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+            "SELECT DISTINCT s.file_path FROM nodes t
+             CROSS JOIN edges e ON e.target = t.id
+             CROSS JOIN nodes s ON s.id = e.source
              WHERE e.kind = 'imports' AND t.kind = 'file'
                AND s.language = 'nix' AND t.file_path = ?",
         )
@@ -199,13 +135,25 @@ pub(super) fn index_facade_changed_files(
             }
         }
     }
-    index_facade_database_inner(project_root, started, Some(selected_paths), progress)
+    let expanded_sources;
+    let sources = if selected_paths.len() != before_importers {
+        expanded_sources = existing_source_files(project_root);
+        &expanded_sources
+    } else {
+        sources
+    };
+    index_facade_database_inner(
+        project_root,
+        started,
+        Some((selected_paths, sources)),
+        progress,
+    )
 }
 
 pub(super) fn index_facade_database_inner(
     project_root: &Path,
     started: Instant,
-    selected_paths: Option<HashSet<String>>,
+    selection: Option<(HashSet<String>, &[String])>,
     mut progress: IndexProgressCallback<'_>,
 ) -> IndexResult {
     report_step(
@@ -219,7 +167,7 @@ pub(super) fn index_facade_database_inner(
         Ok(conn) => conn,
         Err(err) => return index_failure(err, started),
     };
-    let full_rebuild = selected_paths.is_none();
+    let full_rebuild = selection.is_none();
     let mut conn = match crate::db::index::WalWriteWindow::new(conn, !full_rebuild) {
         Ok(conn) => conn,
         Err(err) => return index_failure(format!("failed to defer WAL: {err}"), started),
@@ -231,10 +179,17 @@ pub(super) fn index_facade_database_inner(
         0,
         0,
     );
-    let mut files = existing_source_files(project_root);
-    if let Some(selected_paths) = selected_paths.as_ref() {
-        files.retain(|path| selected_paths.contains(path));
-    }
+    let (selected_paths, files) = match selection {
+        Some((paths, sources)) => {
+            let files = sources
+                .iter()
+                .filter(|path| paths.contains(*path))
+                .cloned()
+                .collect();
+            (Some(paths), files)
+        }
+        None => (None, existing_source_files(project_root)),
+    };
     let total_files = files.len();
     let indexed_at = now_ms();
     let mut files_indexed = 0usize;

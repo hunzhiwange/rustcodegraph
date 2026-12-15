@@ -1,6 +1,7 @@
 //! Socket.IO registration evidence (upstream tier-synthesizer.ts @15483713).
 //! A socket-shaped name alone is never transport or direction evidence.
 use super::common::{EVENT_FANOUT_CAP, edge, enclosing_fn};
+use crate::resolution::types::SourceFilter;
 use crate::{
     resolution::types::ResolutionContext,
     types::{Edge, EdgeKind, Language, Node, NodeKind},
@@ -234,10 +235,10 @@ pub(super) fn dispatch_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> {
     let paths = ctx.get_all_files();
     let mut selected = HashSet::new();
     for file in &paths {
-        let Some(source) = ctx.read_file(file) else {
-            continue;
-        };
-        if !source.contains("socket.io") {
+        if ctx
+            .read_matching_source(file, SourceFilter::SocketIo)
+            .is_none()
+        {
             continue;
         }
         let lang = if file.ends_with(".ts") || file.ends_with(".tsx") {

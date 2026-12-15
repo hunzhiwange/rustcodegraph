@@ -52,6 +52,15 @@ impl CodeGraph {
         sync_facade_database(&self.project_root, Instant::now(), Some(&mut on_progress))
     }
 
+    /// Reconcile a watcher batch, falling back to discovery for ambiguous paths.
+    pub fn sync_watch_batch_with_progress(
+        &mut self,
+        paths: &[String],
+        mut on_progress: impl FnMut(IndexProgress),
+    ) -> Result<SyncResult, String> {
+        sync_watch_batch(&self.project_root, paths, Some(&mut on_progress))
+    }
+
     pub fn is_indexing(&self) -> bool {
         self.indexing
     }

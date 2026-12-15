@@ -30,17 +30,26 @@ pub(super) fn rn_event_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> {
     let mut native_dispatchers: HashMap<String, HashSet<String>> = HashMap::new();
     let mut js_handlers: HashMap<String, HashMap<String, String>> = HashMap::new();
     for file in ctx.get_all_files() {
+        let native = file.ends_with(".m")
+            || file.ends_with(".mm")
+            || file.ends_with(".swift")
+            || file.ends_with(".java")
+            || file.ends_with(".kt");
+        let javascript = file.ends_with(".js")
+            || file.ends_with(".jsx")
+            || file.ends_with(".ts")
+            || file.ends_with(".tsx")
+            || file.ends_with(".mjs")
+            || file.ends_with(".cjs");
+        if !native && !javascript {
+            continue;
+        }
         let Some(content) = ctx.read_file(&file) else {
             continue;
         };
         let nodes = ctx.get_nodes_in_file(&file);
         let line_of = |idx: usize| super::common::prefix_line_count(&content, idx) + 1;
-        if file.ends_with(".m")
-            || file.ends_with(".mm")
-            || file.ends_with(".swift")
-            || file.ends_with(".java")
-            || file.ends_with(".kt")
-        {
+        if native {
             for cap in NATIVE_SEND_RE.captures_iter(&content) {
                 if let Some(dispatcher) = enclosing_fn(&nodes, line_of(cap.get(0).unwrap().start()))
                 {
@@ -51,13 +60,7 @@ pub(super) fn rn_event_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> {
                 }
             }
         }
-        if file.ends_with(".js")
-            || file.ends_with(".jsx")
-            || file.ends_with(".ts")
-            || file.ends_with(".tsx")
-            || file.ends_with(".mjs")
-            || file.ends_with(".cjs")
-        {
+        if javascript {
             for cap in ADDLISTENER_RE.captures_iter(&content) {
                 let arg = cap[2].to_string();
                 let bare = arg.rsplit('.').next().unwrap_or(&arg);

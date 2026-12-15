@@ -30,6 +30,9 @@ fn join(base: &str, path: &str) -> String {
 pub(crate) fn normalize_routes(ctx: &mut dyn ResolutionContext) -> Vec<Node> {
     let files = ctx.get_all_files();
     let routes = ctx.get_nodes_by_kind(NodeKind::Route);
+    if routes.is_empty() {
+        return Vec::new();
+    }
     let route_files: HashSet<_> = routes.iter().map(|r| r.file_path.clone()).collect();
     let mut registrations = HashSet::new();
     let mut mounts: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -220,7 +223,10 @@ fn walk(
 }
 
 /// Conservative same-package, exact literal HTTP dispatch (upstream 15483713).
-pub(super) fn dispatch_edges(ctx: &mut dyn ResolutionContext) -> Vec<crate::types::Edge> {
+pub(super) fn dispatch_edges(
+    ctx: &mut dyn ResolutionContext,
+    normalized: &[Node],
+) -> Vec<crate::types::Edge> {
     use super::common::{edge, enclosing_fn};
     use crate::types::EdgeKind;
     use serde_json::json;
@@ -237,7 +243,9 @@ pub(super) fn dispatch_edges(ctx: &mut dyn ResolutionContext) -> Vec<crate::type
     };
     let mut routes = ctx.get_nodes_by_kind(NodeKind::Route);
     // normalize_routes updates persistence; this context still has original nodes.
-    let normalized = normalize_routes(ctx);
+    if routes.is_empty() {
+        return Vec::new();
+    }
     for r in &mut routes {
         if let Some(n) = normalized.iter().find(|n| n.id == r.id) {
             *r = n.clone();
@@ -258,6 +266,14 @@ pub(super) fn dispatch_edges(ctx: &mut dyn ResolutionContext) -> Vec<crate::type
         let Some(source) = ctx.read_file(&file) else {
             continue;
         };
+        let imports = ctx.get_import_mappings(&file, lang);
+        if !source.contains("fetch")
+            && !imports
+                .iter()
+                .any(|i| i.source == "axios" && (i.is_default || i.is_namespace))
+        {
+            continue;
+        }
         let Ok(grammar) = Grammar::for_code_language(lang) else {
             continue;
         };
@@ -267,7 +283,6 @@ pub(super) fn dispatch_edges(ctx: &mut dyn ResolutionContext) -> Vec<crate::type
             continue;
         };
         let nodes = ctx.get_nodes_in_file(&file);
-        let imports = ctx.get_import_mappings(&file, lang);
         for call in tree.root_node.descendants_of_type(&["call_expression"]) {
             if call.has_error {
                 continue;

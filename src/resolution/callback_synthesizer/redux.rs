@@ -44,7 +44,7 @@ fn dispatches(node: &SyntaxNode, output: &mut Vec<(String, u64)>) {
 
 pub(super) fn redux_thunk_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> {
     let mut registered = Vec::new();
-    for file in ctx.get_all_files() {
+    for file in ctx.javascript_candidate_files() {
         let nodes = ctx.get_nodes_in_file(&file);
         let Some(language) = nodes.first().map(|n| n.language).filter(|l| {
             matches!(
@@ -193,7 +193,7 @@ pub(super) fn redux_thunk_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> {
 /// Generated hook bindings are scoped to the exact API registration, never a global name match.
 pub(super) fn rtk_query_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> {
     let mut edges = Vec::new();
-    for file in ctx.get_all_files() {
+    for file in ctx.javascript_candidate_files() {
         let nodes = ctx.get_nodes_in_file(&file);
         let Some(language) = nodes.first().map(|n| n.language).filter(|l| {
             matches!(

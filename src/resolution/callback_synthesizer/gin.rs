@@ -28,12 +28,9 @@ pub(super) fn gin_middleware_chain_edges(
     });
     let mut dispatchers = Vec::new();
     for method in queries
-        .get_nodes_by_kind(NodeKind::Method)
+        .get_nodes_by_kind_and_language(NodeKind::Method, Language::Go)
         .unwrap_or_default()
     {
-        if method.language != Language::Go {
-            continue;
-        }
         if !gin_dispatcher_name_has_receiver(&method.name) {
             continue;
         }
