@@ -67,3 +67,66 @@ fn case_013_failed_batches_do_not_hide_later_references() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn edge_and_queue_writes_roll_back_together_and_respect_outer_transaction() {
+    let dir = std::env::temp_dir().join(format!("rcg013-atomic-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut db = DatabaseConnection::initialize(dir.join("graph.db")).unwrap();
+    let mut queries = QueryBuilder::new(db.get_db());
+    for name in ["source", "target"] {
+        queries.insert_node(&make_node_named(name, name)).unwrap();
+    }
+    queries
+        .insert_unresolved_ref(&UnresolvedReference {
+            from_node_id: "source".into(),
+            reference_name: "target".into(),
+            reference_kind: ReferenceKind::Calls,
+            line: 1,
+            column: 0,
+            file_path: Some("a.ts".into()),
+            language: Some(Language::TypeScript),
+            candidates: None,
+        })
+        .unwrap();
+    db.get_db().exec("CREATE TRIGGER fail_ack BEFORE DELETE ON unresolved_refs BEGIN SELECT RAISE(ABORT, 'test'); END").unwrap();
+    let mut resolver =
+        ReferenceResolver::new(dir.to_string_lossy(), QueryBuilder::new(db.get_db()));
+    resolver.resolve_and_persist_batched(None, 10);
+    assert!(
+        resolver
+            .queries
+            .get_outgoing_edges("source", None, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        resolver.queries.get_unresolved_references_count().unwrap(),
+        1
+    );
+    drop(resolver);
+    db.get_db().exec("DROP TRIGGER fail_ack; BEGIN").unwrap();
+    let mut resolver =
+        ReferenceResolver::new(dir.to_string_lossy(), QueryBuilder::new(db.get_db()));
+    assert_eq!(
+        resolver
+            .resolve_and_persist_batched(None, 10)
+            .stats
+            .resolved,
+        1
+    );
+    assert_eq!(
+        resolver.queries.get_unresolved_references_count().unwrap(),
+        0
+    );
+    drop(resolver);
+    db.get_db().exec("ROLLBACK").unwrap();
+    assert_eq!(
+        QueryBuilder::new(db.get_db())
+            .get_unresolved_references_count()
+            .unwrap(),
+        1
+    );
+    db.close().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

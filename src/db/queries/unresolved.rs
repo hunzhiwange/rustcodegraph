@@ -194,18 +194,43 @@ impl<'db> QueryBuilder<'db> {
         }
         // 有些 resolver 只确认同一节点的部分引用，必须按三元组删除，
         // 保留未解析的同名/不同 kind 引用给后续策略继续尝试。
-        let mut stmt = self.db.prepare(
-            "DELETE FROM unresolved_refs WHERE from_node_id = ? AND reference_name = ? AND reference_kind = ?",
-        )?;
-        self.db.transaction(&mut |_tx| {
-            for reference in refs {
-                stmt.run(positional(vec![
-                    reference.from_node_id.as_str(),
-                    reference.reference_name.as_str(),
-                    reference.reference_kind.as_str(),
-                ]))?;
-            }
-            Ok(())
-        })
+        self.db
+            .transaction(&mut |tx| delete_reference_keys(tx, refs))
     }
+
+    /// Commit graph edges and acknowledge the corresponding queue entries together.
+    pub(crate) fn persist_resolution_batch(
+        &mut self,
+        edges: &[Edge],
+        refs: &[ResolvedReferenceKey],
+    ) -> SqliteResult<()> {
+        // A savepoint also works when a library caller owns an outer transaction.
+        self.db.exec("SAVEPOINT resolution_batch")?;
+        let result = self
+            .insert_edges(edges)
+            .and_then(|_| delete_reference_keys(self.db, refs))
+            .and_then(|_| self.db.exec("RELEASE resolution_batch"));
+        if result.is_err() {
+            self.db
+                .exec("ROLLBACK TO resolution_batch; RELEASE resolution_batch")?;
+        }
+        result
+    }
+}
+
+fn delete_reference_keys(
+    db: &mut dyn SqliteDatabase,
+    refs: &[ResolvedReferenceKey],
+) -> SqliteResult<()> {
+    let mut stmt = db.prepare(
+        "DELETE FROM unresolved_refs WHERE from_node_id = ? AND reference_name = ? AND reference_kind = ?",
+    )?;
+    for reference in refs {
+        stmt.run(positional(vec![
+            reference.from_node_id.as_str(),
+            reference.reference_name.as_str(),
+            reference.reference_kind.as_str(),
+        ]))?;
+    }
+    Ok(())
 }

@@ -186,33 +186,24 @@ impl<'db> ReferenceResolver<'db> {
             let workers = std::thread::available_parallelism().map_or(1, usize::from);
             let result = self.resolve_all_readonly_parallel(&batch, workers);
             let edges = self.create_edges(&result.resolved);
-            if !edges.is_empty() {
-                let _ = self.queries.insert_edges(&edges);
-            }
-            if !result.resolved.is_empty() {
-                let keys = result
-                    .resolved
-                    .iter()
-                    .map(|reference| ResolvedReferenceKey {
-                        from_node_id: reference.original.from_node_id.clone(),
-                        reference_name: reference.original.reference_name.clone(),
-                        reference_kind: reference_kind_name(reference.original.reference_kind)
-                            .to_string(),
-                    })
-                    .collect::<Vec<_>>();
-                let _ = self.queries.delete_specific_resolved_references(&keys);
-            }
-            if !result.unresolved.is_empty() {
-                let keys = result
-                    .unresolved
-                    .iter()
-                    .map(|reference| ResolvedReferenceKey {
-                        from_node_id: reference.from_node_id.clone(),
-                        reference_name: reference.reference_name.clone(),
-                        reference_kind: reference_kind_name(reference.reference_kind).to_string(),
-                    })
-                    .collect::<Vec<_>>();
-                let _ = self.queries.delete_specific_resolved_references(&keys);
+            let keys = result
+                .resolved
+                .iter()
+                .map(|r| &r.original)
+                .chain(&result.unresolved)
+                .map(|r| ResolvedReferenceKey {
+                    from_node_id: r.from_node_id.clone(),
+                    reference_name: r.reference_name.clone(),
+                    reference_kind: reference_kind_name(r.reference_kind).to_string(),
+                })
+                .collect::<Vec<_>>();
+            if self
+                .queries
+                .persist_resolution_batch(&edges, &keys)
+                .is_err()
+            {
+                // The transaction left these entries queued for the next sync.
+                break;
             }
 
             aggregate_stats.total += result.stats.total;
