@@ -2,12 +2,14 @@
 
 ## [Unreleased]
 
+
+## [2.0.9] - 2026-12-15
+
 ### Fixes
 
 - Parent projects now skip third-party Git submodules during indexing and watch, and syncing removes their previously indexed files.
 
 - Small edits in large Git projects sync faster in `rustcodegraph watch` by checking the reported files and doing less work to update cross-file references and framework links.
-
 
 ## [2.0.8] - 2026-12-12
 
@@ -344,3 +346,4 @@
 [2.0.6]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.6
 [2.0.7]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.7
 [2.0.8]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.8
+[2.0.9]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.9
