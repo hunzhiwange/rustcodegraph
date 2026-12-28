@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [2.9.12] - 2026-12-28
+
 ### Fixes
 
 - On Windows, the shared MCP daemon now starts even when its previous port is reserved or already in use.
@@ -415,3 +418,4 @@
 [2.0.9]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.9
 [2.9.10]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.9.10
 [2.9.11]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.9.11
+[2.9.12]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.9.12
