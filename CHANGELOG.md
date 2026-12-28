@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 
+## [2.9.13] - 2026-12-28
+
+### Fixes
+
+- macOS releases now build both Apple Silicon and Intel packages on one Mac and retry automatically if GitHub cannot allocate a runner.
+
 ## [2.9.12] - 2026-12-28
 
 ### Fixes
@@ -419,3 +425,4 @@
 [2.9.10]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.9.10
 [2.9.11]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.9.11
 [2.9.12]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.9.12
+[2.9.13]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.9.13
