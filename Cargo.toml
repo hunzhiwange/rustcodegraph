@@ -1,6 +1,6 @@
 [package]
 name = "rustcodegraph"
-version = "2.9.10"
+version = "2.9.11"
 edition = "2024"
 description = "Local-first code intelligence graph and CLI for AI agents"
 license = "MIT"

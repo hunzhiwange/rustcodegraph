@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [2.9.11] - 2026-12-28
+
 ### Fixes
 
 - Sync and watch now reconnect JavaScript and TypeScript callers when path aliases or workspace package names change.
@@ -408,3 +411,4 @@
 [2.0.8]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.8
 [2.0.9]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.0.9
 [2.9.10]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.9.10
+[2.9.11]: https://github.com/hunzhiwange/rustcodegraph/releases/tag/v2.9.11
