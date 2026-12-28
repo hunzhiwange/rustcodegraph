@@ -19,7 +19,7 @@ use crate::types::{
 use super::ContextBuilder;
 use super::graph_utils::{
     apply_file_diversity_cap, apply_non_production_cap, insert_node, is_type_hierarchy_kind,
-    make_subgraph, node_sort_key, push_edge_unique, sorted_node_ids, trim_to_max_nodes,
+    make_subgraph, push_edge_unique, sorted_node_ids, trim_to_max_nodes,
 };
 use super::options::{
     ResolvedFindOptions, ceil_div, ceil_mul, default_text_search_kinds, definition_node_kinds,
@@ -42,7 +42,7 @@ impl<'a, 'db> ContextBuilder<'a, 'db> {
         let mut edges = Vec::<Edge>::new();
         let mut roots = Vec::<String>::new();
 
-        if query.trim().is_empty() {
+        if query.trim().is_empty() || opts.max_nodes == 0 || opts.search_limit == 0 {
             return Ok(make_subgraph(nodes, edges, roots, None));
         }
 
@@ -266,6 +266,12 @@ impl<'a, 'db> ContextBuilder<'a, 'db> {
             )?;
         }
 
+        // Prefix and compound matches use their own candidate kinds. Honor
+        // the caller's filter before they can displace eligible roots.
+        let allowed = |hit: &SearchResult| {
+            opts.node_kinds.is_empty() || opts.node_kinds.contains(&hit.node.kind)
+        };
+        search_results.retain(allowed);
         sort_results(&mut search_results);
         search_results.truncate(ceil_mul(opts.search_limit, 3));
 
@@ -274,9 +280,8 @@ impl<'a, 'db> ContextBuilder<'a, 'db> {
             .filter(|result| result.score >= opts.min_score)
             .collect::<Vec<_>>();
         filtered_results = self.resolve_imports_to_definitions(filtered_results)?;
-        if filtered_results.len() > opts.search_limit {
-            filtered_results.truncate(opts.search_limit);
-        }
+        filtered_results.retain(allowed);
+        filtered_results.truncate(opts.search_limit.min(opts.max_nodes));
 
         let confidence = self.compute_confidence(query, &symbols_from_query, &filtered_results);
 
@@ -285,61 +290,36 @@ impl<'a, 'db> ContextBuilder<'a, 'db> {
             roots.push(result.node.id.clone());
         }
 
-        let max_hierarchy_nodes = ceil_div(opts.max_nodes, 4);
-        let mut hierarchy_nodes_added = 0;
-        // 类型层级对理解接口/继承很关键，但不能吞掉 context；最多使用总预算的四分之一。
+        // Reserve part of the budget for type relationships, within the
+        // same depth and kind constraints as the ordinary traversal.
+        let hierarchy_kinds = [EdgeKind::Extends, EdgeKind::Implements]
+            .into_iter()
+            .filter(|kind| opts.edge_kinds.is_empty() || opts.edge_kinds.contains(kind))
+            .collect::<Vec<_>>();
+        let mut remaining = ceil_div(opts.max_nodes, 4).min(opts.max_nodes - nodes.len());
         for result in &filtered_results {
-            if hierarchy_nodes_added >= max_hierarchy_nodes {
+            if remaining == 0 || opts.traversal_depth == 0 || hierarchy_kinds.is_empty() {
                 break;
             }
             if !is_type_hierarchy_kind(result.node.kind) {
                 continue;
             }
-            let hierarchy = {
-                let mut traverser = GraphTraverser::new(&mut *self.queries);
-                traverser.get_type_hierarchy(&result.node.id)?
-            };
-            for (id, node) in hierarchy.nodes {
-                if !nodes.contains_key(&id) {
-                    insert_node(&mut nodes, node);
-                    hierarchy_nodes_added += 1;
-                }
-            }
+            let hierarchy = GraphTraverser::new(self.queries).traverse_bfs(
+                &result.node.id,
+                Some(TraversalOptions {
+                    max_depth: Some(opts.traversal_depth as Count),
+                    edge_kinds: Some(hierarchy_kinds.clone()),
+                    node_kinds: non_empty_kinds(&opts.node_kinds),
+                    direction: Some(TraversalDirection::Both),
+                    limit: Some(remaining as Count),
+                    include_start: Some(false),
+                }),
+            )?;
+            let before = nodes.len();
+            nodes.extend(hierarchy.nodes);
+            remaining -= nodes.len() - before;
             for edge in hierarchy.edges {
                 push_edge_unique(&mut edges, edge);
-            }
-        }
-
-        if hierarchy_nodes_added > 0 {
-            // 第一层层级可能只带来父类/接口；对这些 sibling 再补一次层级，
-            // 可以在同一预算内保住 override/implements 的可解释路径。
-            let root_set = roots.iter().cloned().collect::<HashSet<_>>();
-            let mut pass2_candidates = nodes
-                .values()
-                .filter(|node| is_type_hierarchy_kind(node.kind) && !root_set.contains(&node.id))
-                .cloned()
-                .collect::<Vec<_>>();
-            pass2_candidates.sort_by_key(node_sort_key);
-
-            for candidate in pass2_candidates {
-                if hierarchy_nodes_added >= max_hierarchy_nodes {
-                    break;
-                }
-                let sibling_hierarchy = {
-                    let mut traverser = GraphTraverser::new(&mut *self.queries);
-                    traverser.get_type_hierarchy(&candidate.id)?
-                };
-                for (id, node) in sibling_hierarchy.nodes {
-                    if !nodes.contains_key(&id) && hierarchy_nodes_added < max_hierarchy_nodes {
-                        insert_node(&mut nodes, node);
-                        hierarchy_nodes_added += 1;
-                    }
-                }
-                for edge in sibling_hierarchy.edges {
-                    if nodes.contains_key(&edge.source) && nodes.contains_key(&edge.target) {
-                        push_edge_unique(&mut edges, edge);
-                    }
-                }
             }
         }
 
@@ -377,20 +357,25 @@ impl<'a, 'db> ContextBuilder<'a, 'db> {
             final_nodes.contains_key(&edge.source) && final_nodes.contains_key(&edge.target)
         });
 
+        roots.retain(|id| final_nodes.contains_key(id));
         let final_node_ids = sorted_node_ids(&final_nodes);
         // 节点裁剪后重新查一次节点间边，能恢复 traversal 未覆盖但最终节点之间真实存在的关系。
-        let recovered_edges = self.queries.find_edges_between_nodes(
-            &final_node_ids,
-            Some(vec![
-                EdgeKind::Calls,
-                EdgeKind::Extends,
-                EdgeKind::Implements,
-                EdgeKind::References,
-                EdgeKind::Overrides,
-            ]),
-        )?;
-        for edge in recovered_edges {
-            push_edge_unique(&mut final_edges, edge);
+        if opts.traversal_depth > 0 {
+            let kinds = non_empty_edges(&opts.edge_kinds).unwrap_or_else(|| {
+                vec![
+                    EdgeKind::Calls,
+                    EdgeKind::Extends,
+                    EdgeKind::Implements,
+                    EdgeKind::References,
+                    EdgeKind::Overrides,
+                ]
+            });
+            for edge in self
+                .queries
+                .find_edges_between_nodes(&final_node_ids, Some(kinds))?
+            {
+                push_edge_unique(&mut final_edges, edge);
+            }
         }
 
         Ok(make_subgraph(

@@ -361,7 +361,7 @@ fn format_file_source_view(
     }
 
     let requested_limit = limit.unwrap_or(DEFAULT_NODE_FILE_VIEW_LINES);
-    let end = (offset + requested_limit - 1).min(total);
+    let end = (offset - 1).saturating_add(requested_limit).min(total);
     if offset != 1 || limit.is_some() || end < total {
         lines.push(format!("Showing lines {offset}-{end} of {total}."));
     }

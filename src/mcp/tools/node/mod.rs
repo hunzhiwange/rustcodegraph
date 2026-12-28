@@ -13,7 +13,6 @@ use serde_json::Value;
 
 use super::ToolHandler;
 use super::response::{ToolResult, text_result, truncate_output};
-use super::shared::{find_symbol_matches, normalize_slashes};
 use super::validation::{not_indexed_message, unindexed_project_path_message};
 
 pub(super) fn run(
@@ -73,19 +72,12 @@ pub(super) fn run(
         return handler.with_worktree_notice(result, project_path);
     }
 
-    let mut nodes = find_symbol_matches(&mut cg, symbol);
-    if let Some(file_hint) = file_hint.filter(|hint| !hint.is_empty()) {
-        let normalized_hint = normalize_slashes(file_hint);
-        nodes.retain(|node| {
-            let normalized_path = normalize_slashes(&node.file_path);
-            normalized_path == normalized_hint
-                || normalized_path.ends_with(&format!("/{normalized_hint}"))
-                || normalized_path.ends_with(&normalized_hint)
-        });
-    }
-    if let Some(line) = args.get("line").and_then(Value::as_u64) {
-        ToolHandler::narrow_nodes_to_line(&mut nodes, line);
-    }
+    let mut nodes = handler.find_symbol_matches_at(
+        &mut cg,
+        symbol,
+        file_hint,
+        args.get("line").and_then(Value::as_u64),
+    );
 
     let result = if nodes.is_empty() {
         text_result(&format!("No symbol found for `{symbol}`"))

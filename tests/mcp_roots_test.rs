@@ -624,3 +624,82 @@ mod mcp_project_resolution_via_roots_list_issue_196 {
         );
     }
 }
+
+#[test]
+fn requests_during_roots_negotiation_are_answered_and_file_filters_stay_in_project() {
+    let cwd = TempDir::new("rcg-interleaved-cwd");
+    let root = TempDir::new("rcg-interleaved-root");
+    fs::create_dir(root.path().join("src")).unwrap();
+    fs::write(
+        root.path().join("src/auth.ts"),
+        "export function run() { return 1; }",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("other.ts"),
+        "export function run() { return 2; }\nexport function extra() { return run(); }",
+    )
+    .unwrap();
+    let mut graph = CodeGraph::init_sync(root.path()).unwrap();
+    assert!(graph.index_all(Default::default()).success);
+    graph.close();
+    let mut child = spawn_server(cwd.path());
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{"roots":{}},"clientInfo":client_info()}}),
+    );
+    wait_for_message(&mut child.messages, |m| m["id"] == 0, 5000);
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rustcodegraph_status","arguments":{}}}),
+    );
+    let roots = wait_for_message(&mut child.messages, |m| m["method"] == "roots/list", 5000);
+    send(&mut child, json!({"jsonrpc":"2.0","id":2,"method":"ping"}));
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rustcodegraph_callers","arguments":{"symbol":"run","file":"src/auth.ts"}}}),
+    );
+    wait_for_message(&mut child.messages, |m| m["id"] == 2, 5000);
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":roots["id"],"result":{"roots":[{"uri":file_uri(root.path())}]}}),
+    );
+    let first = wait_for_message(&mut child.messages, |m| m["id"] == 1, 5000);
+    assert!(response_text(&first).contains("Files indexed:** 2"));
+    let callers = wait_for_message(&mut child.messages, |m| m["id"] == 3, 5000);
+    assert!(
+        response_text(&callers).contains("src/auth.ts")
+            && !response_text(&callers).contains("extra"),
+        "{callers}"
+    );
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rustcodegraph_files","arguments":{"path":"src","format":"flat"}}}),
+    );
+    let files = wait_for_message(&mut child.messages, |m| m["id"] == 4, 5000);
+    assert!(
+        response_text(&files).contains("src/auth.ts")
+            && !response_text(&files).contains("other.ts"),
+        "{files}"
+    );
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/list"}),
+    );
+    let list = wait_for_message(&mut child.messages, |m| m["id"] == 5, 5000);
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "rustcodegraph_search"));
+    assert!(tools.iter().any(|t| t["name"] == "rustcodegraph_callers"
+        && t["inputSchema"]["properties"]["file"]["type"] == "string"));
+    for (id, tool, key) in [
+        (6, "rustcodegraph_query", "search"),
+        (7, "rustcodegraph_search", "query"),
+    ] {
+        send(
+            &mut child,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":{(key):"extra","kind":"function"}}}),
+        );
+        let response = wait_for_message(&mut child.messages, |m| m["id"] == id, 5000);
+        assert!(response_text(&response).contains("extra"), "{response}");
+    }
+}

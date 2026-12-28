@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::types::{Node, NodeKind};
+use regex::Regex;
 
 pub const STOP_WORDS: &[&str] = &[
     "the",
@@ -605,4 +606,42 @@ pub fn is_distinctive_identifier(token: &str) -> bool {
 /// Convenience wrapper for callers that already have a node.
 pub fn node_name_match_bonus(node: &Node, query: &str) -> f64 {
     name_match_bonus(&node.name, query)
+}
+
+pub fn glob_to_regex(pattern: &str) -> Result<Regex, regex::Error> {
+    // 这是 files 工具的轻量 glob：`**` 跨目录，`*` 和 `?` 不跨 `/`。
+    let mut escaped = if pattern.contains('/') {
+        String::from("^")
+    } else {
+        String::from("^(?:.*/)?")
+    };
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' if chars.get(i + 1) == Some(&'*') => {
+                if chars.get(i + 2) == Some(&'/') {
+                    escaped.push_str("(?:.*/)?");
+                    i += 3;
+                } else {
+                    escaped.push_str(".*");
+                    i += 2;
+                }
+            }
+            '*' => {
+                escaped.push_str("[^/]*");
+                i += 1;
+            }
+            '?' => {
+                escaped.push_str("[^/]");
+                i += 1;
+            }
+            c => {
+                escaped.push_str(&regex::escape(&c.to_string()));
+                i += 1;
+            }
+        }
+    }
+    escaped.push('$');
+    Regex::new(&escaped)
 }

@@ -29,16 +29,18 @@ use serde_json::Value;
 
 use crate::sync::worktree::WorktreeIndexMismatch;
 
+pub use crate::search::query_utils::glob_to_regex;
 pub use budget::{
     ExploreOutputBudget, adaptive_explore_enabled, explore_line_numbers_enabled,
     get_explore_budget, get_explore_output_budget, number_source_lines,
 };
+pub use files::filter_indexed_files;
 pub use registry::{get_static_tools, is_tool_allowed, tools};
 pub use response::{
     ToolContent, ToolResult, error_result, format_degraded_banner, format_stale_banner,
     format_stale_footer, text_result, truncate_output,
 };
-pub use shared::glob_to_regex;
+pub use search::search_symbol_nodes;
 
 pub const MAX_OUTPUT_LENGTH: usize = 15_000;
 pub const MAX_INPUT_LENGTH: usize = 10_000;

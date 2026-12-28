@@ -80,82 +80,7 @@ impl<'a, 'db> GraphTraverser<'a, 'db> {
         start_id: &str,
         options: Option<TraversalOptions>,
     ) -> SqliteResult<Subgraph> {
-        // BFS 会优先扩展 contains/calls 边，返回更贴近“代码结构和调用流”的邻域；
-        // 节点批量读取减少大图遍历时的 SQLite 往返。
-        let opts = ResolvedTraversalOptions::from(options.unwrap_or_else(empty_traversal_options));
-        let Some(start_node) = self.queries.get_node_by_id(start_id)? else {
-            return Ok(empty_subgraph());
-        };
-
-        let mut nodes = HashMap::new();
-        let mut edges = Vec::new();
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::from([TraversalStep {
-            node: start_node.clone(),
-            edge: None,
-            depth: 0,
-        }]);
-
-        if opts.include_start {
-            nodes.insert(start_node.id.clone(), start_node);
-        }
-
-        while !queue.is_empty() && nodes.len() < opts.limit {
-            let step = queue.pop_front().expect("queue checked non-empty");
-            let node = step.node;
-
-            if visited.contains(&node.id) {
-                continue;
-            }
-            visited.insert(node.id.clone());
-
-            if let Some(edge) = step.edge {
-                edges.push(edge);
-            }
-
-            if step.depth >= opts.max_depth {
-                continue;
-            }
-
-            let mut adjacent_edges =
-                self.get_adjacent_edges(&node.id, opts.direction, opts.edge_kinds.as_slice())?;
-            adjacent_edges.sort_by_key(edge_priority);
-
-            let want_ids: Vec<String> = adjacent_edges
-                .iter()
-                .map(|edge| other_endpoint(edge, &node.id))
-                .filter(|id| !visited.contains(id))
-                .collect();
-            let neighbor_nodes = if want_ids.is_empty() {
-                HashMap::new()
-            } else {
-                self.queries.get_nodes_by_ids(&want_ids)?
-            };
-
-            for adj_edge in adjacent_edges {
-                let next_node_id = other_endpoint(&adj_edge, &node.id);
-                if visited.contains(&next_node_id) {
-                    continue;
-                }
-
-                let Some(next_node) = neighbor_nodes.get(&next_node_id).cloned() else {
-                    continue;
-                };
-
-                if !opts.node_kinds.is_empty() && !opts.node_kinds.contains(&next_node.kind) {
-                    continue;
-                }
-
-                nodes.insert(next_node.id.clone(), next_node.clone());
-                queue.push_back(TraversalStep {
-                    node: next_node,
-                    edge: Some(adj_edge),
-                    depth: step.depth + 1,
-                });
-            }
-        }
-
-        Ok(make_subgraph(nodes, edges, vec![start_id.to_string()]))
+        self.traverse(start_id, options, false)
     }
 
     /// Traverse the graph using depth-first search.
@@ -164,71 +89,97 @@ impl<'a, 'db> GraphTraverser<'a, 'db> {
         start_id: &str,
         options: Option<TraversalOptions>,
     ) -> SqliteResult<Subgraph> {
-        let opts = ResolvedTraversalOptions::from(options.unwrap_or_else(empty_traversal_options));
-        let Some(start_node) = self.queries.get_node_by_id(start_id)? else {
-            return Ok(empty_subgraph());
-        };
-
-        let mut nodes = HashMap::new();
-        let mut edges = Vec::new();
-        let mut visited = HashSet::new();
-
-        if opts.include_start {
-            nodes.insert(start_node.id.clone(), start_node.clone());
-        }
-
-        self.dfs_recursive(start_node, 0, &opts, &mut nodes, &mut edges, &mut visited)?;
-        Ok(make_subgraph(nodes, edges, vec![start_id.to_string()]))
+        self.traverse(start_id, options, true)
     }
 
-    fn dfs_recursive(
+    fn traverse(
         &mut self,
-        node: Node,
-        depth: usize,
-        opts: &ResolvedTraversalOptions,
-        nodes: &mut HashMap<String, Node>,
-        edges: &mut Vec<Edge>,
-        visited: &mut HashSet<String>,
-    ) -> SqliteResult<()> {
-        if visited.contains(&node.id) || nodes.len() >= opts.limit || depth >= opts.max_depth {
-            return Ok(());
+        start_id: &str,
+        options: Option<TraversalOptions>,
+        depth_first: bool,
+    ) -> SqliteResult<Subgraph> {
+        let opts = ResolvedTraversalOptions::from(options.unwrap_or_else(empty_traversal_options));
+        if opts.limit == 0 {
+            return Ok(empty_subgraph());
         }
-
-        visited.insert(node.id.clone());
-
-        let adjacent_edges =
-            self.get_adjacent_edges(&node.id, opts.direction, opts.edge_kinds.as_slice())?;
-        let want_ids: Vec<String> = adjacent_edges
-            .iter()
-            .map(|edge| other_endpoint(edge, &node.id))
-            .filter(|id| !visited.contains(id))
-            .collect();
-        let neighbor_nodes = if want_ids.is_empty() {
-            HashMap::new()
-        } else {
-            self.queries.get_nodes_by_ids(&want_ids)?
+        let Some(start) = self.queries.get_node_by_id(start_id)? else {
+            return Ok(empty_subgraph());
         };
-
-        for edge in adjacent_edges {
-            let next_node_id = other_endpoint(&edge, &node.id);
-            if visited.contains(&next_node_id) {
+        let mut nodes = HashMap::new();
+        let mut edges = Vec::new();
+        let mut queue = VecDeque::from([TraversalStep {
+            node: start,
+            edge: None,
+            depth: 0,
+        }]);
+        let mut depths = HashMap::new();
+        // BFS discovers the minimum depth on enqueue. DFS can reach a join
+        // by a shorter route later and must then expand it again.
+        let mut queued = HashSet::from([start_id.to_owned()]);
+        while let Some(TraversalStep { node, edge, depth }) = queue.pop_front() {
+            if depths.get(&node.id).is_some_and(|prior| *prior <= depth) {
                 continue;
             }
-
-            let Some(next_node) = neighbor_nodes.get(&next_node_id).cloned() else {
+            let id = node.id.clone();
+            let first = depths.insert(id.clone(), depth).is_none();
+            if first && (depth > 0 || opts.include_start) {
+                nodes.insert(id.clone(), node);
+                if let Some(edge) = edge {
+                    edges.push(edge);
+                }
+                if nodes.len() == opts.limit {
+                    break;
+                }
+            }
+            if depth >= opts.max_depth {
                 continue;
+            }
+            let mut adjacent = self.get_adjacent_edges(&id, opts.direction, &opts.edge_kinds)?;
+            if depth_first {
+                adjacent.reverse();
+            } else {
+                adjacent.sort_by_key(edge_priority);
+            }
+            let mut candidates = adjacent.into_iter().filter_map(|edge| {
+                let next = other_endpoint(&edge, &id);
+                if depth_first {
+                    if depths.get(&next).is_some_and(|prior| *prior <= depth + 1) {
+                        return None;
+                    }
+                } else if !queued.insert(next.clone()) {
+                    return None;
+                }
+                Some((next, edge))
+            });
+            let remaining = opts.limit.saturating_sub(nodes.len() + queue.len());
+            // Avoid loading a huge fan-out for a small bounded BFS.
+            let candidates: Vec<_> = if !depth_first && opts.node_kinds.is_empty() {
+                candidates.by_ref().take(remaining).collect()
+            } else {
+                candidates.collect()
             };
-
-            if !opts.node_kinds.is_empty() && !opts.node_kinds.contains(&next_node.kind) {
-                continue;
+            let ids: Vec<_> = candidates.iter().map(|(id, _)| id.clone()).collect();
+            let neighbors = self.queries.get_nodes_by_ids(&ids)?;
+            for (next, edge) in candidates {
+                let Some(node) = neighbors.get(&next) else {
+                    continue;
+                };
+                if !opts.node_kinds.is_empty() && !opts.node_kinds.contains(&node.kind) {
+                    continue;
+                }
+                let step = TraversalStep {
+                    node: node.clone(),
+                    edge: Some(edge),
+                    depth: depth + 1,
+                };
+                if depth_first {
+                    queue.push_front(step);
+                } else {
+                    queue.push_back(step);
+                }
             }
-
-            nodes.insert(next_node.id.clone(), next_node.clone());
-            edges.push(edge);
-            self.dfs_recursive(next_node, depth + 1, opts, nodes, edges, visited)?;
         }
-
-        Ok(())
+        Ok(make_subgraph(nodes, edges, vec![start_id.to_string()]))
     }
 
     fn get_adjacent_edges(
@@ -258,69 +209,11 @@ impl<'a, 'db> GraphTraverser<'a, 'db> {
         node_id: &str,
         max_depth: Option<usize>,
     ) -> SqliteResult<Vec<NodeEdge>> {
-        let mut result = Vec::new();
-        let mut visited = HashSet::new();
-        self.get_callers_recursive(
+        self.call_neighbors(
             node_id,
             max_depth.unwrap_or(1),
-            0,
-            &mut result,
-            &mut visited,
-        )?;
-        Ok(result)
-    }
-
-    fn get_callers_recursive(
-        &mut self,
-        node_id: &str,
-        max_depth: usize,
-        current_depth: usize,
-        result: &mut Vec<NodeEdge>,
-        visited: &mut HashSet<String>,
-    ) -> SqliteResult<()> {
-        if current_depth >= max_depth || visited.contains(node_id) {
-            return Ok(());
-        }
-        visited.insert(node_id.to_string());
-
-        let incoming_edges = self.queries.get_incoming_edges(
-            node_id,
-            Some(vec![
-                EdgeKind::Calls,
-                EdgeKind::References,
-                EdgeKind::Imports,
-                EdgeKind::Instantiates,
-            ]),
-        )?;
-        if incoming_edges.is_empty() {
-            return Ok(());
-        }
-
-        let source_ids: Vec<String> = incoming_edges
-            .iter()
-            .map(|edge| edge.source.clone())
-            .collect();
-        let caller_nodes = self.queries.get_nodes_by_ids(&source_ids)?;
-
-        for edge in incoming_edges {
-            if let Some(caller_node) = caller_nodes.get(&edge.source).cloned()
-                && !visited.contains(&caller_node.id)
-            {
-                result.push(NodeEdge {
-                    node: caller_node.clone(),
-                    edge: edge.clone(),
-                });
-                self.get_callers_recursive(
-                    &caller_node.id,
-                    max_depth,
-                    current_depth + 1,
-                    result,
-                    visited,
-                )?;
-            }
-        }
-
-        Ok(())
+            TraversalDirection::Incoming,
+        )
     }
 
     /// Find all functions/methods called by a function.
@@ -329,70 +222,47 @@ impl<'a, 'db> GraphTraverser<'a, 'db> {
         node_id: &str,
         max_depth: Option<usize>,
     ) -> SqliteResult<Vec<NodeEdge>> {
-        let mut result = Vec::new();
-        let mut visited = HashSet::new();
-        self.get_callees_recursive(
+        self.call_neighbors(
             node_id,
             max_depth.unwrap_or(1),
-            0,
-            &mut result,
-            &mut visited,
-        )?;
-        Ok(result)
+            TraversalDirection::Outgoing,
+        )
     }
 
-    fn get_callees_recursive(
+    fn call_neighbors(
         &mut self,
         node_id: &str,
-        max_depth: usize,
-        current_depth: usize,
-        result: &mut Vec<NodeEdge>,
-        visited: &mut HashSet<String>,
-    ) -> SqliteResult<()> {
-        if current_depth >= max_depth || visited.contains(node_id) {
-            return Ok(());
-        }
-        visited.insert(node_id.to_string());
-
-        let outgoing_edges = self.queries.get_outgoing_edges(
+        depth: usize,
+        direction: TraversalDirection,
+    ) -> SqliteResult<Vec<NodeEdge>> {
+        let mut graph = self.traverse_bfs(
             node_id,
-            Some(vec![
-                EdgeKind::Calls,
-                EdgeKind::References,
-                EdgeKind::Imports,
-                EdgeKind::Instantiates,
-            ]),
-            None,
+            Some(TraversalOptions {
+                max_depth: Some(depth as u64),
+                direction: Some(direction),
+                edge_kinds: Some(vec![
+                    EdgeKind::Calls,
+                    EdgeKind::References,
+                    EdgeKind::Imports,
+                    EdgeKind::Instantiates,
+                ]),
+                include_start: Some(false),
+                limit: Some(u64::MAX),
+                node_kinds: None,
+            }),
         )?;
-        if outgoing_edges.is_empty() {
-            return Ok(());
-        }
-
-        let target_ids: Vec<String> = outgoing_edges
-            .iter()
-            .map(|edge| edge.target.clone())
-            .collect();
-        let callee_nodes = self.queries.get_nodes_by_ids(&target_ids)?;
-
-        for edge in outgoing_edges {
-            if let Some(callee_node) = callee_nodes.get(&edge.target).cloned()
-                && !visited.contains(&callee_node.id)
-            {
-                result.push(NodeEdge {
-                    node: callee_node.clone(),
-                    edge: edge.clone(),
-                });
-                self.get_callees_recursive(
-                    &callee_node.id,
-                    max_depth,
-                    current_depth + 1,
-                    result,
-                    visited,
-                )?;
-            }
-        }
-
-        Ok(())
+        Ok(graph
+            .edges
+            .into_iter()
+            .filter_map(|edge| {
+                let id = if direction == TraversalDirection::Incoming {
+                    &edge.source
+                } else {
+                    &edge.target
+                };
+                graph.nodes.remove(id).map(|node| NodeEdge { node, edge })
+            })
+            .collect())
     }
 
     /// Get the call graph for a function.
@@ -426,95 +296,24 @@ impl<'a, 'db> GraphTraverser<'a, 'db> {
 
     /// Get the type hierarchy for a class/interface.
     pub fn get_type_hierarchy(&mut self, node_id: &str) -> SqliteResult<Subgraph> {
-        let Some(focal_node) = self.queries.get_node_by_id(node_id)? else {
-            return Ok(empty_subgraph());
-        };
-
-        let mut nodes = HashMap::new();
-        let mut edges = Vec::new();
-        let mut visited = HashSet::new();
-        nodes.insert(focal_node.id.clone(), focal_node);
-
-        self.get_type_ancestors(node_id, &mut nodes, &mut edges, &mut visited)?;
-        self.get_type_descendants(node_id, &mut nodes, &mut edges, &mut visited)?;
-
-        Ok(make_subgraph(nodes, edges, vec![node_id.to_string()]))
-    }
-
-    fn get_type_ancestors(
-        &mut self,
-        node_id: &str,
-        nodes: &mut HashMap<String, Node>,
-        edges: &mut Vec<Edge>,
-        visited: &mut HashSet<String>,
-    ) -> SqliteResult<()> {
-        if visited.contains(node_id) {
-            return Ok(());
+        // Traverse each direction independently. A single visited set would
+        // mark the root on the ancestor pass and prevent all descendant lookups.
+        let mut hierarchy = empty_subgraph();
+        for direction in [TraversalDirection::Outgoing, TraversalDirection::Incoming] {
+            let pass = self.traverse_bfs(
+                node_id,
+                Some(TraversalOptions {
+                    direction: Some(direction),
+                    edge_kinds: Some(vec![EdgeKind::Extends, EdgeKind::Implements]),
+                    limit: Some(u64::MAX),
+                    ..empty_traversal_options()
+                }),
+            )?;
+            hierarchy.nodes.extend(pass.nodes);
+            hierarchy.edges.extend(pass.edges);
+            hierarchy.roots = pass.roots;
         }
-        visited.insert(node_id.to_string());
-
-        let outgoing_edges = self.queries.get_outgoing_edges(
-            node_id,
-            Some(vec![EdgeKind::Extends, EdgeKind::Implements]),
-            None,
-        )?;
-        if outgoing_edges.is_empty() {
-            return Ok(());
-        }
-        let parent_ids = outgoing_edges
-            .iter()
-            .map(|edge| edge.target.clone())
-            .collect::<Vec<_>>();
-        let parents = self.queries.get_nodes_by_ids(&parent_ids)?;
-
-        for edge in outgoing_edges {
-            if let Some(parent_node) = parents.get(&edge.target).cloned()
-                && !nodes.contains_key(&parent_node.id)
-            {
-                nodes.insert(parent_node.id.clone(), parent_node.clone());
-                edges.push(edge);
-                self.get_type_ancestors(&parent_node.id, nodes, edges, visited)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn get_type_descendants(
-        &mut self,
-        node_id: &str,
-        nodes: &mut HashMap<String, Node>,
-        edges: &mut Vec<Edge>,
-        visited: &mut HashSet<String>,
-    ) -> SqliteResult<()> {
-        if visited.contains(node_id) {
-            return Ok(());
-        }
-        visited.insert(node_id.to_string());
-
-        let incoming_edges = self
-            .queries
-            .get_incoming_edges(node_id, Some(vec![EdgeKind::Extends, EdgeKind::Implements]))?;
-        if incoming_edges.is_empty() {
-            return Ok(());
-        }
-        let child_ids = incoming_edges
-            .iter()
-            .map(|edge| edge.source.clone())
-            .collect::<Vec<_>>();
-        let children = self.queries.get_nodes_by_ids(&child_ids)?;
-
-        for edge in incoming_edges {
-            if let Some(child_node) = children.get(&edge.source).cloned()
-                && !nodes.contains_key(&child_node.id)
-            {
-                nodes.insert(child_node.id.clone(), child_node.clone());
-                edges.push(edge);
-                self.get_type_descendants(&child_node.id, nodes, edges, visited)?;
-            }
-        }
-
-        Ok(())
+        Ok(hierarchy)
     }
 
     /// Find all usages of a symbol.
@@ -555,93 +354,67 @@ impl<'a, 'db> GraphTraverser<'a, 'db> {
 
         let mut nodes = HashMap::new();
         let mut edges = Vec::new();
-        let mut visited = HashSet::new();
-        nodes.insert(focal_node.id.clone(), focal_node);
-
-        self.get_impact_recursive(node_id, max_depth, 0, &mut nodes, &mut edges, &mut visited)?;
-        Ok(make_subgraph(nodes, edges, vec![node_id.to_string()]))
-    }
-
-    fn get_impact_recursive(
-        &mut self,
-        node_id: &str,
-        max_depth: usize,
-        current_depth: usize,
-        nodes: &mut HashMap<String, Node>,
-        edges: &mut Vec<Edge>,
-        visited: &mut HashSet<String>,
-    ) -> SqliteResult<()> {
-        // impact 从“谁引用我”向外扩散；若起点是容器，先纳入子节点，让修改 class/
-        // module 时能看到成员级影响。
-        if current_depth >= max_depth || visited.contains(node_id) {
-            return Ok(());
-        }
-        visited.insert(node_id.to_string());
-
-        if let Some(focal_node) = self.queries.get_node_by_id(node_id)?
-            && is_container_kind(&focal_node.kind)
-        {
-            let contains_edges =
-                self.queries
-                    .get_outgoing_edges(node_id, Some(vec![EdgeKind::Contains]), None)?;
-            if !contains_edges.is_empty() {
-                let child_ids = contains_edges
-                    .iter()
-                    .map(|edge| edge.target.clone())
-                    .collect::<Vec<_>>();
-                let children = self.queries.get_nodes_by_ids(&child_ids)?;
-                for edge in contains_edges {
-                    if let Some(child_node) = children.get(&edge.target).cloned()
-                        && !visited.contains(&child_node.id)
-                    {
-                        nodes.insert(child_node.id.clone(), child_node.clone());
-                        edges.push(edge);
-                        self.get_impact_recursive(
-                            &child_node.id,
-                            max_depth,
-                            current_depth,
-                            nodes,
-                            edges,
-                            visited,
-                        )?;
-                    }
+        // A member belongs to its container at zero cost. Every dependency
+        // adds one hop. Pop in nondecreasing distance so a long branch cannot
+        // hide the shorter route to a shared dependent.
+        let mut queue = VecDeque::from([TraversalStep {
+            node: focal_node,
+            edge: None,
+            depth: 0,
+        }]);
+        let mut best = HashMap::from([(node_id.to_owned(), 0)]);
+        while let Some(TraversalStep { node, edge, depth }) = queue.pop_front() {
+            if nodes.contains_key(&node.id) {
+                continue;
+            }
+            let id = node.id.clone();
+            let container = is_container_kind(&node.kind);
+            nodes.insert(id.clone(), node);
+            if let Some(edge) = edge {
+                edges.push(edge);
+            }
+            if depth >= max_depth {
+                continue;
+            }
+            let mut adjacent = self.queries.get_incoming_edges(&id, None)?;
+            adjacent.retain(|e| e.kind != EdgeKind::Contains);
+            if container {
+                adjacent.extend(self.queries.get_outgoing_edges(
+                    &id,
+                    Some(vec![EdgeKind::Contains]),
+                    None,
+                )?);
+            }
+            let mut next = Vec::new();
+            for edge in adjacent {
+                let member = edge.kind == EdgeKind::Contains;
+                let other = other_endpoint(&edge, &id);
+                let distance = depth + usize::from(!member);
+                if best.get(&other).is_some_and(|d| *d <= distance) {
+                    continue;
+                }
+                best.insert(other.clone(), distance);
+                next.push((other, edge, distance));
+            }
+            let ids = next.iter().map(|(id, _, _)| id.clone()).collect::<Vec<_>>();
+            let neighbors = self.queries.get_nodes_by_ids(&ids)?;
+            for (other, edge, distance) in next {
+                let Some(node) = neighbors.get(&other).cloned() else {
+                    continue;
+                };
+                let step = TraversalStep {
+                    node,
+                    edge: Some(edge),
+                    depth: distance,
+                };
+                if distance == depth {
+                    queue.push_front(step);
+                } else {
+                    queue.push_back(step);
                 }
             }
         }
-
-        let incoming_edges: Vec<Edge> = self
-            .queries
-            .get_incoming_edges(node_id, None)?
-            .into_iter()
-            .filter(|edge| edge.kind != EdgeKind::Contains)
-            .collect();
-        if incoming_edges.is_empty() {
-            return Ok(());
-        }
-        let source_ids = incoming_edges
-            .iter()
-            .map(|edge| edge.source.clone())
-            .collect::<Vec<_>>();
-        let sources = self.queries.get_nodes_by_ids(&source_ids)?;
-
-        for edge in incoming_edges {
-            if let Some(source_node) = sources.get(&edge.source).cloned()
-                && !nodes.contains_key(&source_node.id)
-            {
-                nodes.insert(source_node.id.clone(), source_node.clone());
-                edges.push(edge);
-                self.get_impact_recursive(
-                    &source_node.id,
-                    max_depth,
-                    current_depth + 1,
-                    nodes,
-                    edges,
-                    visited,
-                )?;
-            }
-        }
-
-        Ok(())
+        Ok(make_subgraph(nodes, edges, vec![node_id.to_string()]))
     }
 
     /// Find the shortest path between two nodes.
@@ -651,67 +424,48 @@ impl<'a, 'db> GraphTraverser<'a, 'db> {
         to_id: &str,
         edge_kinds: &[EdgeKind],
     ) -> SqliteResult<Option<Vec<PathStep>>> {
-        // 这里用 BFS 保证第一条命中的路径最短；PathStep 保留进入节点的边，
-        // 方便渲染时解释每一跳的来源。
-        let Some(from_node) = self.queries.get_node_by_id(from_id)? else {
-            return Ok(None);
-        };
-        if self.queries.get_node_by_id(to_id)?.is_none() {
+        // Store a single predecessor per discovered node. Copying entire
+        // paths into the queue multiplies memory use on converging branches.
+        if self.queries.get_node_by_id(from_id)?.is_none()
+            || self.queries.get_node_by_id(to_id)?.is_none()
+        {
             return Ok(None);
         }
-
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::from([(
-            from_id.to_string(),
-            vec![PathStep {
-                node: from_node,
-                edge: None,
-            }],
-        )]);
-
-        while let Some((node_id, path)) = queue.pop_front() {
-            if node_id == to_id {
-                return Ok(Some(path));
+        let mut predecessors = HashMap::new();
+        let mut queue = VecDeque::from([from_id.to_owned()]);
+        while let Some(id) = queue.pop_front() {
+            if id == to_id {
+                break;
             }
-
-            if visited.contains(&node_id) {
-                continue;
-            }
-            visited.insert(node_id.clone());
-
             let kinds = (!edge_kinds.is_empty()).then(|| edge_kinds.to_vec());
-            let outgoing_edges = self.queries.get_outgoing_edges(&node_id, kinds, None)?;
-            if outgoing_edges.is_empty() {
-                continue;
-            }
-
-            let want_ids: Vec<String> = outgoing_edges
-                .iter()
-                .map(|edge| edge.target.clone())
-                .filter(|id| !visited.contains(id))
-                .collect();
-            let next_nodes = if want_ids.is_empty() {
-                HashMap::new()
-            } else {
-                self.queries.get_nodes_by_ids(&want_ids)?
-            };
-
-            for edge in outgoing_edges {
-                if visited.contains(&edge.target) {
+            for edge in self.queries.get_outgoing_edges(&id, kinds, None)? {
+                if edge.target == from_id || predecessors.contains_key(&edge.target) {
                     continue;
                 }
-                if let Some(next_node) = next_nodes.get(&edge.target).cloned() {
-                    let mut next_path = path.clone();
-                    next_path.push(PathStep {
-                        node: next_node,
-                        edge: Some(edge.clone()),
-                    });
-                    queue.push_back((edge.target, next_path));
-                }
+                queue.push_back(edge.target.clone());
+                predecessors.insert(edge.target.clone(), edge);
             }
         }
-
-        Ok(None)
+        let mut ids = vec![to_id.to_owned()];
+        let mut current = to_id;
+        while current != from_id {
+            let Some(edge) = predecessors.get(current) else {
+                return Ok(None);
+            };
+            current = &edge.source;
+            ids.push(current.to_owned());
+        }
+        let mut nodes = self.queries.get_nodes_by_ids(&ids)?;
+        Ok(ids
+            .into_iter()
+            .rev()
+            .map(|id| {
+                Some(PathStep {
+                    node: nodes.remove(&id)?,
+                    edge: predecessors.remove(&id),
+                })
+            })
+            .collect())
     }
 
     /// Get the containment hierarchy for a node, immediate parent first.
@@ -733,6 +487,9 @@ impl<'a, 'db> GraphTraverser<'a, 'db> {
                 break;
             };
 
+            if visited.contains(&first_edge.source) {
+                break;
+            }
             if let Some(parent_node) = self.queries.get_node_by_id(&first_edge.source)? {
                 current_id = parent_node.id.clone();
                 ancestors.push(parent_node);

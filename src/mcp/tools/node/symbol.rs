@@ -33,7 +33,18 @@ fn node_source_snippet(project_root: &Path, node: &Node) -> Option<String> {
     if start > source_lines.len() {
         return None;
     }
-    if end == start {
+    // A one-line declaration (especially a constant or import) should
+    // never absorb the next function just because it opens a brace.
+    if end == start
+        && matches!(
+            node.kind,
+            NodeKind::Function | NodeKind::Method | NodeKind::Class | NodeKind::Struct
+        )
+        && (source_lines[start - 1].contains('{')
+            || source_lines
+                .get(start)
+                .is_some_and(|line| line.trim_start().starts_with('{')))
+    {
         end = infer_block_end_line(&source_lines, start);
     }
     Some(numbered_lines(&source_lines, start, end).join("\n"))

@@ -90,6 +90,24 @@ impl ToolHandler {
         find_symbol_matches(cg, symbol)
     }
 
+    /// Shared symbol selection for MCP and CLI structured output.
+    pub fn find_symbol_matches_at(
+        &mut self,
+        cg: &mut crate::CodeGraph,
+        symbol: &str,
+        file: Option<&str>,
+        line: Option<u64>,
+    ) -> Vec<Node> {
+        let mut nodes = find_symbol_matches(cg, symbol);
+        if let Some(hint) = file.map(str::trim).filter(|s| !s.is_empty()) {
+            super::shared::narrow_to_file(&mut nodes, &cg.get_project_root(), hint);
+        }
+        if let Some(line) = line {
+            Self::narrow_nodes_to_line(&mut nodes, line);
+        }
+        nodes
+    }
+
     pub(super) fn narrow_nodes_to_line(nodes: &mut Vec<Node>, line: u64) {
         if nodes.len() <= 1 {
             return;

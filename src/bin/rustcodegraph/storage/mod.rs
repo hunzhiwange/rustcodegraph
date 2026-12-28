@@ -14,12 +14,8 @@ use std::collections::BTreeMap;
 use rustcodegraph::types::LineNumber;
 use serde::Serialize;
 
-pub(crate) use query::{
-    affected_files_for_changes, edge_matches_for_symbol, find_symbol_nodes, query_nodes, read_files,
-};
-pub(crate) use source::{
-    format_matches, is_test_file, normalize_index_path, read_node_source, read_numbered_file_range,
-};
+pub(crate) use query::affected_files_for_changes;
+pub(crate) use source::{is_test_file, normalize_index_path};
 pub(crate) use sqlite::{
     check_sqlite_initialized, database_path, initialize_sqlite_database, is_sqlite_initialized,
     open_sqlite_database,
@@ -44,7 +40,7 @@ pub(crate) struct SqliteStats {
 pub(crate) struct QueryMatch {
     // 这是 CLI 查询输出的轻量视图，不包含完整 Node 字段，减少 SQLite row mapping 成本。
     pub(crate) id: String,
-    pub(crate) kind: String,
+    pub(crate) kind: rustcodegraph::NodeKind,
     pub(crate) name: String,
     pub(crate) qualified_name: String,
     pub(crate) file_path: String,
@@ -52,10 +48,16 @@ pub(crate) struct QueryMatch {
     pub(crate) signature: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum EdgeDirection {
-    /// 遍历 callers：当前节点是 edge target。
-    Incoming,
-    /// 遍历 callees：当前节点是 edge source。
-    Outgoing,
+impl From<rustcodegraph::Node> for QueryMatch {
+    fn from(node: rustcodegraph::Node) -> Self {
+        Self {
+            id: node.id,
+            kind: node.kind,
+            name: node.name,
+            qualified_name: node.qualified_name,
+            file_path: node.file_path,
+            start_line: node.start_line,
+            signature: node.signature,
+        }
+    }
 }

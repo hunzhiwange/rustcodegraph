@@ -145,3 +145,130 @@ fn cli_query_commands_are_not_disabled_by_the_mcp_allowlist() {
     assert!(!stdout.contains("disabled via RUSTCODEGRAPH_MCP_TOOLS"));
     assert!(stdout.contains("## Flow"), "{stdout}");
 }
+
+fn disambiguation_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    fs::write(fixture.path().join("auth.ts"),
+        "export const ANSWER = 42;\nexport function auth_check() { return 1; }\nexport function entryA() { return auth_check(); }\nexport function empty() { return 1; }\nexport function logOnly() { return 'auth_check()'; }\nexport function commented() {\n // auth_check()\n return 10;\n}\n").unwrap();
+    fs::write(fixture.path().join("oauth.ts"),
+        "export function authXcheck() { return 2; }\nexport function empty() { return 2; }\nexport function another() { return empty(); }").unwrap();
+    assert!(fixture.cg.index_all(Default::default()).success);
+    fixture
+}
+
+#[test]
+fn file_hints_match_whole_components_in_text_and_json() {
+    let fixture = disambiguation_fixture();
+    for hint in [
+        "auth.ts",
+        "./auth.ts",
+        fixture.path().join("auth.ts").to_str().unwrap(),
+    ] {
+        let text = run_cli(&fixture, &["node", "empty", "--file", hint]);
+        assert!(
+            text.contains("return 1;") && !text.contains("oauth.ts"),
+            "{text}"
+        );
+        let nodes = run_cli(&fixture, &["node", "--file", hint, "empty", "--json"]);
+        let matches: serde_json::Value = serde_json::from_str(&nodes).unwrap();
+        assert_eq!(matches.as_array().unwrap().len(), 1);
+        assert_eq!(matches[0]["filePath"], "auth.ts");
+        for command in ["callers", "impact"] {
+            let json = run_cli(&fixture, &[command, "empty", "--file", hint, "--json"]);
+            assert_eq!(json.trim(), "[]", "{command} {hint}");
+        }
+    }
+}
+
+#[test]
+fn callers_ignore_comment_and_string_mentions_and_impact_excludes_the_seed() {
+    let fixture = disambiguation_fixture();
+    let callers = run_cli(&fixture, &["callers", "auth_check"]);
+    assert!(
+        callers.contains("entryA")
+            && !callers.contains("logOnly")
+            && !callers.contains("commented"),
+        "{callers}"
+    );
+    let impact = run_cli(&fixture, &["impact", "empty", "--file", "auth.ts"]);
+    assert!(impact.contains("affects 0 symbols"), "{impact}");
+    let search = run_cli(
+        &fixture,
+        &["query", "auth_check", "--kind", "function", "--json"],
+    );
+    assert!(
+        search.contains("auth_check") && !search.contains("authXcheck"),
+        "{search}"
+    );
+}
+
+#[test]
+fn single_line_symbols_and_short_file_mode_respect_source_boundaries() {
+    let fixture = disambiguation_fixture();
+    let text = run_cli(&fixture, &["node", "ANSWER"]);
+    assert!(
+        text.contains("ANSWER = 42") && !text.contains("auth_check"),
+        "{text}"
+    );
+    let short = run_cli(&fixture, &["node", "-f", "auth.ts", "--limit", "1"]);
+    assert!(
+        short.contains("Showing lines 1-1") && !short.contains("auth_check"),
+        "{short}"
+    );
+    let huge = run_cli(
+        &fixture,
+        &[
+            "node",
+            "--file",
+            "auth.ts",
+            "--offset",
+            "2",
+            "--limit",
+            "18446744073709551615",
+        ],
+    );
+    assert!(huge.contains("Showing lines 2-9"), "{huge}");
+}
+
+#[test]
+fn affected_uses_literal_paths_and_applies_globs_instead_of_default_test_selection() {
+    let mut fixture = disambiguation_fixture();
+    fs::create_dir(fixture.path().join("e2e")).unwrap();
+    for (name, func, path) in [
+        ("a.test.ts", "testA", "./auth"),
+        ("e2e/smoke.ts", "smokeA", "../auth"),
+        ("e2e/smoke.tsx", "smokeB", "../auth"),
+    ] {
+        fs::write(
+            fixture.path().join(name),
+            format!(
+                "import {{ entryA }} from '{path}';\nexport function {func}() {{return entryA()}}"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        fixture.path().join("b.test.ts"),
+        "import { authXcheck } from './oauth';\nexport function testB(){return authXcheck()}",
+    )
+    .unwrap();
+    assert!(fixture.cg.index_all(Default::default()).success);
+    let output = run_cli(&fixture, &["affected", "auth.ts", "--quiet"]);
+    assert_eq!(output.trim(), "a.test.ts");
+    for flag in ["--filter", "-f"] {
+        let output = run_cli(
+            &fixture,
+            &["affected", flag, "e2e/*.ts", "auth.ts", "--quiet"],
+        );
+        assert_eq!(output.trim(), "e2e/smoke.ts");
+        let empty = run_cli(
+            &fixture,
+            &["affected", "auth.ts", flag, "nothing/**", "--json"],
+        );
+        assert_eq!(empty.trim(), "[]");
+    }
+    let listed = run_cli(&fixture, &["files", "--pattern", "**/auth.ts", "--json"]);
+    let files: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(files.as_array().unwrap().len(), 1);
+    assert_eq!(files[0]["path"], "auth.ts");
+}

@@ -59,7 +59,20 @@ impl CodeGraph {
     }
 
     pub fn get_detected_frameworks(&self) -> Vec<String> {
-        Vec::new()
+        if self.get_last_indexed_at().is_none() {
+            return Vec::new();
+        }
+        let Ok(mut db) = DatabaseConnection::open(facade_database_path(&self.project_root)) else {
+            return Vec::new();
+        };
+        let mut context = crate::resolution::index::create_resolver(
+            self.project_root.to_string_lossy().into_owned(),
+            QueryBuilder::new(db.get_db()),
+        );
+        crate::resolution::frameworks::index::detect_frameworks(&mut context)
+            .iter()
+            .map(|resolver| resolver.name().to_owned())
+            .collect()
     }
 
     pub fn reinitialize_resolver(&mut self) {}

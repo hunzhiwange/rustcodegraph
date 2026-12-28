@@ -6,7 +6,10 @@
 use std::io::{self, Read};
 use std::path::Path;
 
-use rustcodegraph::mcp::tools::{ToolHandler, ToolResult};
+use rustcodegraph::mcp::tools::{
+    ToolHandler, ToolResult, filter_indexed_files, glob_to_regex, search_symbol_nodes,
+};
+use rustcodegraph::{CodeGraph, Node};
 use serde_json::{Map, Value, json};
 
 use super::super::args::{
@@ -14,18 +17,41 @@ use super::super::args::{
     resolve_project_path, result_limit,
 };
 use super::super::storage::{
-    EdgeDirection, QueryMatch, affected_files_for_changes, edge_matches_for_symbol,
-    find_symbol_nodes, is_test_file, normalize_index_path, open_sqlite_database, query_nodes,
-    read_files,
+    QueryMatch, affected_files_for_changes, is_sqlite_initialized, is_test_file,
+    normalize_index_path, open_sqlite_database,
 };
 
-pub(crate) fn command_files(args: &[String]) -> Result<(), String> {
-    let project_root = resolve_project_path(path_option(args).or_else(|| command_path_arg(args)));
-    let filter = option_value(args, "--filter").or_else(|| option_value(args, "-f"));
+fn open_graph(root: &Path) -> Result<CodeGraph, String> {
+    CodeGraph::open_sync(root).map_err(|err| err.message().to_owned())
+}
 
+fn print_nodes(nodes: Vec<Node>) -> Result<(), String> {
+    let rows = nodes.into_iter().map(QueryMatch::from).collect::<Vec<_>>();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&rows).map_err(|err| err.to_string())?
+    );
+    Ok(())
+}
+
+pub(crate) fn command_files(args: &[String]) -> Result<(), String> {
+    let mut path = path_option(args);
+    let mut filter = option_value(args, "--filter").or_else(|| option_value(args, "-f"));
+    if let Some(arg) = command_path_arg(args) {
+        if path.is_none() && is_sqlite_initialized(Path::new(&arg)) {
+            path = Some(arg);
+        } else if filter.is_none() {
+            filter = Some(arg);
+        }
+    }
+    let project_root = resolve_project_path(path);
+    let pattern = option_value(args, "--pattern");
     if has_flag(args, "-j", "--json") {
-        let conn = open_sqlite_database(&project_root)?;
-        let files = read_files(&conn, filter.as_deref())?;
+        let files = filter_indexed_files(
+            open_graph(&project_root)?.get_files(),
+            filter.as_deref(),
+            pattern.as_deref(),
+        )?;
         println!(
             "{}",
             serde_json::to_string_pretty(&files).map_err(|err| err.to_string())?
@@ -34,10 +60,10 @@ pub(crate) fn command_files(args: &[String]) -> Result<(), String> {
     }
 
     let mut tool_args = Map::new();
-    if let Some(filter) = filter.or_else(|| command_path_arg(args)) {
+    if let Some(filter) = filter {
         tool_args.insert("path".to_string(), json!(filter));
     }
-    if let Some(pattern) = option_value(args, "--pattern") {
+    if let Some(pattern) = pattern {
         tool_args.insert("pattern".to_string(), json!(pattern));
     }
     if let Some(format) = option_value(args, "--format") {
@@ -66,13 +92,12 @@ pub(crate) fn command_query(args: &[String]) -> Result<(), String> {
     let kind_filter = option_value(args, "-k").or_else(|| option_value(args, "--kind"));
 
     if has_flag(args, "-j", "--json") {
-        let conn = open_sqlite_database(&project_root)?;
-        let matches = query_nodes(&conn, &search, kind_filter.as_deref(), limit)?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&matches).map_err(|err| err.to_string())?
-        );
-        return Ok(());
+        return print_nodes(search_symbol_nodes(
+            &mut open_graph(&project_root)?,
+            &search,
+            kind_filter.as_deref(),
+            limit,
+        ));
     }
 
     let mut tool_args = Map::new();
@@ -113,18 +138,20 @@ pub(crate) fn command_node(args: &[String]) -> Result<(), String> {
         return Err("missing required <name> argument".to_owned());
     }
     if has_flag(args, "-j", "--json") {
-        let conn = open_sqlite_database(&project_root)?;
-        let matches = find_symbol_nodes(&conn, &symbol)?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&matches).map_err(|err| err.to_string())?
+        let mut graph = open_graph(&project_root)?;
+        let nodes = ToolHandler::new(true).find_symbol_matches_at(
+            &mut graph,
+            &symbol,
+            file_hint.as_deref(),
+            option_value(args, "--line").and_then(|l| l.parse().ok()),
         );
-        return Ok(());
+        return print_nodes(nodes);
     }
 
     let mut tool_args = Map::new();
     tool_args.insert("symbol".to_string(), json!(symbol));
     tool_args.insert("includeCode".to_string(), json!(true));
+    insert_u64_arg(&mut tool_args, "line", option_value(args, "--line"));
     if let Some(file) = file_hint {
         tool_args.insert("file".to_string(), json!(file));
     }
@@ -170,62 +197,75 @@ pub(crate) fn command_explore(args: &[String]) -> Result<(), String> {
 }
 
 pub(crate) fn command_callers(args: &[String]) -> Result<(), String> {
-    let Some(symbol) = query_arg(args) else {
-        return Err("missing required <symbol> argument".to_owned());
-    };
-    let project_root = resolve_project_path(path_option(args));
-    let limit = result_limit(args, 20);
-    if has_flag(args, "-j", "--json") {
-        let conn = open_sqlite_database(&project_root)?;
-        let matches = edge_matches_for_symbol(&conn, &symbol, EdgeDirection::Incoming, 1, limit)?;
-        return print_symbol_graph_matches(args, &matches, &symbol, "callers");
-    }
-    print_mcp_tool_text(
-        "rustcodegraph_callers",
-        &project_root,
-        mcp_symbol_args(args, &symbol, limit, None),
-    )
+    command_graph(args, "rustcodegraph_callers")
 }
 
 pub(crate) fn command_callees(args: &[String]) -> Result<(), String> {
-    let Some(symbol) = query_arg(args) else {
-        return Err("missing required <symbol> argument".to_owned());
-    };
-    let project_root = resolve_project_path(path_option(args));
-    let limit = result_limit(args, 20);
-    if has_flag(args, "-j", "--json") {
-        let conn = open_sqlite_database(&project_root)?;
-        let matches = edge_matches_for_symbol(&conn, &symbol, EdgeDirection::Outgoing, 1, limit)?;
-        return print_symbol_graph_matches(args, &matches, &symbol, "callees");
-    }
-    print_mcp_tool_text(
-        "rustcodegraph_callees",
-        &project_root,
-        mcp_symbol_args(args, &symbol, limit, None),
-    )
+    command_graph(args, "rustcodegraph_callees")
 }
 
 pub(crate) fn command_impact(args: &[String]) -> Result<(), String> {
-    let Some(symbol) = query_arg(args) else {
-        return Err("missing required <symbol> argument".to_owned());
-    };
+    command_graph(args, "rustcodegraph_impact")
+}
+
+fn command_graph(args: &[String], tool: &str) -> Result<(), String> {
+    let symbol = query_arg(args).ok_or("missing required <symbol> argument")?;
     let project_root = resolve_project_path(path_option(args));
+    let impact = tool == "rustcodegraph_impact";
+    let limit = result_limit(args, if impact { 50 } else { 20 });
     let depth = option_value(args, "-d")
         .or_else(|| option_value(args, "--depth"))
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(2);
-    let limit = result_limit(args, 50);
-    if has_flag(args, "-j", "--json") {
-        let conn = open_sqlite_database(&project_root)?;
-        let matches =
-            edge_matches_for_symbol(&conn, &symbol, EdgeDirection::Incoming, depth, limit)?;
-        return print_symbol_graph_matches(args, &matches, &symbol, "impact");
+    let params = mcp_symbol_args(args, &symbol, limit, impact.then_some(depth));
+    if !has_flag(args, "-j", "--json") {
+        return print_mcp_tool_text(tool, &project_root, params);
     }
-    print_mcp_tool_text(
-        "rustcodegraph_impact",
-        &project_root,
-        mcp_symbol_args(args, &symbol, limit, Some(depth)),
-    )
+
+    let mut graph = open_graph(&project_root)?;
+    let seeds = ToolHandler::new(true).find_symbol_matches_at(
+        &mut graph,
+        &symbol,
+        params.get("file").and_then(Value::as_str),
+        None,
+    );
+    let mut seen = std::collections::HashSet::new();
+    let mut matches = Vec::new();
+    for node in seeds {
+        let mut neighbors: Vec<_> = if impact {
+            graph
+                .get_impact_radius(&node.id, depth as u64)
+                .nodes
+                .into_values()
+                .filter(|other| other.id != node.id)
+                .collect()
+        } else {
+            let entries = if tool == "rustcodegraph_callers" {
+                graph.get_callers(&node.id, 1)
+            } else {
+                graph.get_callees(&node.id, 1)
+            };
+            entries.into_iter().map(|entry| entry.node).collect()
+        };
+        neighbors.sort_by(|a, b| {
+            (&a.file_path, a.start_line, &a.name, &a.id).cmp(&(
+                &b.file_path,
+                b.start_line,
+                &b.name,
+                &b.id,
+            ))
+        });
+        matches.extend(
+            neighbors
+                .into_iter()
+                .filter(|n| seen.insert(n.id.clone()))
+                .take(limit.saturating_sub(matches.len())),
+        );
+        if matches.len() >= limit {
+            break;
+        }
+    }
+    print_nodes(matches)
 }
 
 pub(crate) fn command_affected(args: &[String]) -> Result<(), String> {
@@ -261,16 +301,21 @@ pub(crate) fn command_affected(args: &[String]) -> Result<(), String> {
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(5);
     let affected = affected_files_for_changes(&conn, &files, depth)?;
-    let test_files = affected
-        .iter()
-        .filter(|path| is_test_file(path))
-        .cloned()
-        .collect::<Vec<_>>();
-    // 默认优先输出受影响测试文件；没有测试命中时才回退到全部受影响文件，便于 CI 直接消费。
-    let output = if test_files.is_empty() {
+    let output = if let Some(pattern) =
+        option_value(args, "--filter").or_else(|| option_value(args, "-f"))
+    {
+        let glob = glob_to_regex(&pattern).map_err(|err| format!("invalid filter: {err}"))?;
         affected
+            .into_iter()
+            .filter(|path| glob.is_match(path))
+            .collect()
     } else {
-        test_files
+        let tests: Vec<_> = affected
+            .iter()
+            .filter(|path| is_test_file(path))
+            .cloned()
+            .collect();
+        if tests.is_empty() { affected } else { tests }
     };
     if has_flag(args, "-j", "--json") {
         println!(
@@ -292,35 +337,6 @@ pub(crate) fn command_affected(args: &[String]) -> Result<(), String> {
         for path in output {
             println!("  {path}");
         }
-    }
-    Ok(())
-}
-
-fn print_symbol_graph_matches(
-    args: &[String],
-    matches: &[QueryMatch],
-    symbol: &str,
-    label: &str,
-) -> Result<(), String> {
-    if has_flag(args, "-j", "--json") {
-        // 图查询的 JSON 输出保持原始 QueryMatch，避免文本格式变化影响脚本用户。
-        println!(
-            "{}",
-            serde_json::to_string_pretty(matches).map_err(|err| err.to_string())?
-        );
-        return Ok(());
-    }
-
-    if matches.is_empty() {
-        println!("No {label} found for \"{symbol}\"");
-        return Ok(());
-    }
-
-    for node in matches {
-        println!(
-            "{}  {}  {}:{}",
-            node.kind, node.name, node.file_path, node.start_line
-        );
     }
     Ok(())
 }

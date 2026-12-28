@@ -70,15 +70,44 @@ impl CodeGraph {
     }
 
     pub fn get_project_name_tokens(&self) -> HashSet<String> {
-        HashSet::new()
+        if self.get_last_indexed_at().is_none() {
+            return HashSet::new();
+        }
+        crate::search::query_utils::derive_project_name_tokens(&self.project_root.to_string_lossy())
     }
 
     pub fn get_top_route_file(&self) -> Option<TopRouteFile> {
-        None
+        let mut db = DatabaseConnection::open(facade_database_path(&self.project_root)).ok()?;
+        let top = QueryBuilder::new(db.get_db()).get_top_route_file().ok()??;
+        Some(TopRouteFile {
+            file_path: top.file_path,
+            route_count: top.route_count as u64,
+            total_routes: top.total_routes as u64,
+        })
     }
 
-    pub fn get_routing_manifest(&self, _limit: Option<u64>) -> Option<RoutingManifest> {
-        None
+    pub fn get_routing_manifest(&self, limit: Option<u64>) -> Option<RoutingManifest> {
+        let mut db = DatabaseConnection::open(facade_database_path(&self.project_root)).ok()?;
+        let limit = limit.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+        let manifest = QueryBuilder::new(db.get_db())
+            .get_routing_manifest(limit)
+            .ok()??;
+        Some(RoutingManifest {
+            entries: manifest
+                .entries
+                .into_iter()
+                .map(|entry| RoutingManifestEntry {
+                    url: entry.url,
+                    handler: entry.handler,
+                    handler_file: entry.handler_file,
+                    handler_line: entry.handler_line as u64,
+                    handler_kind: entry.handler_kind,
+                })
+                .collect(),
+            top_handler_file: manifest.top_handler_file,
+            top_handler_file_count: manifest.top_handler_file_count as u64,
+            total_routes: manifest.total_routes as u64,
+        })
     }
 
     pub fn get_outgoing_edges(&mut self, node_id: &str) -> Vec<Edge> {

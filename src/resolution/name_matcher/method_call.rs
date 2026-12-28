@@ -146,7 +146,19 @@ pub fn match_method_call(
         let mut best = None;
         let mut best_score = 0;
         for method in target_methods {
-            let class_words = split_camel_case(&method.qualified_name);
+            // Rust qualified names include the source filename. A receiver
+            // named "runner" is not evidence for runner_pool.rs::External::halt.
+            let owner = if method.language == Language::Rust {
+                method
+                    .qualified_name
+                    .rsplit("::")
+                    .nth(1)
+                    .filter(|name| !name.ends_with(".rs"))
+                    .unwrap_or_default()
+            } else {
+                &method.qualified_name
+            };
+            let class_words = split_camel_case(owner);
             let mut score = receiver_words
                 .iter()
                 .filter(|word| {

@@ -6,8 +6,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use regex::Regex;
-
 use crate::types::{EdgeKind, Language, Node, NodeKind};
 
 pub(super) fn find_symbol_matches(cg: &mut crate::CodeGraph, symbol: &str) -> Vec<Node> {
@@ -32,19 +30,20 @@ pub(super) fn find_symbol_matches(cg: &mut crate::CodeGraph, symbol: &str) -> Ve
             .unwrap_or_default();
     }
 
-    let mut results = cg.search_nodes(symbol, None);
-    if results.is_empty()
-        && let Some(tail) = last_qualifier_part(symbol).filter(|tail| *tail != symbol)
-    {
-        // 用户常传 `Class.method`、`pkg/path.Symbol` 这类限定名；索引里可能只存
-        // 尾段 name，所以先宽搜 tail，再用 qualified_name 做保守过滤。
-        results = cg.search_nodes(tail, None);
+    // Scope filtering must happen before a ranked-search limit can discard
+    // the intended overload. Look up every exact tail first.
+    let mut matches = last_qualifier_part(symbol)
+        .map(|tail| cg.get_nodes_by_name(tail))
+        .unwrap_or_default();
+    matches.retain(|node| node_matches_symbol(node, symbol));
+    if matches.is_empty() {
+        matches = cg
+            .search_nodes(symbol, None)
+            .into_iter()
+            .map(|hit| hit.node)
+            .filter(|node| node_matches_symbol(node, symbol))
+            .collect();
     }
-    let mut matches = results
-        .into_iter()
-        .map(|result| result.node)
-        .filter(|node| node_matches_symbol(node, symbol))
-        .collect::<Vec<_>>();
     sort_nodes_for_output(&mut matches);
     matches
 }
@@ -66,29 +65,19 @@ pub(super) fn edge_kind_label(kind: EdgeKind) -> &'static str {
     }
 }
 
-pub(super) fn file_hint_matches(file_path: &str, hint: &str) -> bool {
-    // 兼容绝对/相对、Windows 分隔符和 basename hint；多定义符号需要靠这个缩小
-    // 到用户正在看的文件。
-    let path = normalize_slashes(file_path);
-    let hint = normalize_slashes(hint);
-    path == hint || path.ends_with(&format!("/{hint}")) || path.ends_with(&hint)
-}
-
-pub(super) fn same_monorepo_scope(a: &str, b: &str) -> bool {
-    // apps/* monorepo 中同名服务很多；跨 app 合并 callers/callees 会制造假流。
-    match (apps_scope(a), apps_scope(b)) {
-        (Some(left), Some(right)) => left == right,
-        (Some(_), None) | (None, Some(_)) => false,
-        (None, None) => true,
-    }
-}
-
-pub(super) fn apps_scope(path: &str) -> Option<String> {
-    let mut parts = path.split('/');
-    if parts.next()? != "apps" {
-        return None;
-    }
-    Some(format!("apps/{}", parts.next()?))
+// Prefer an exact project-relative path. Suffix hints must start at a
+// component boundary: auth.ts must never select oauth.ts.
+pub(super) fn narrow_to_file(nodes: &mut Vec<Node>, root: &str, hint: &str) {
+    let normalized = normalize_slashes(hint);
+    let relative = Path::new(&normalized)
+        .strip_prefix(root)
+        .ok()
+        .map(|p| normalize_slashes(&p.to_string_lossy()))
+        .unwrap_or(normalized);
+    let hint = relative.trim_start_matches("./");
+    let exact = nodes.iter().any(|node| node.file_path == hint);
+    let suffix = format!("/{hint}");
+    nodes.retain(|node| node.file_path == hint || (!exact && node.file_path.ends_with(&suffix)));
 }
 
 pub(super) fn sort_node_edge_rows(rows: &mut [(Node, crate::types::Edge)]) {
@@ -129,38 +118,12 @@ pub(super) fn node_matches_symbol(node: &Node, symbol: &str) -> bool {
     }
     let normalized_symbol = symbol.replace("::", ".").replace('/', ".");
     let normalized_qualified = node.qualified_name.replace("::", ".").replace('/', ".");
-    normalized_qualified.ends_with(&normalized_symbol)
-        || normalized_qualified
-            .to_ascii_lowercase()
-            .ends_with(&normalized_symbol.to_ascii_lowercase())
-}
-
-pub fn glob_to_regex(pattern: &str) -> Result<Regex, regex::Error> {
-    // 这是 files 工具的轻量 glob：`**` 跨目录，`*` 和 `?` 不跨 `/`。
-    let mut escaped = String::new();
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '*' if chars.get(i + 1) == Some(&'*') => {
-                escaped.push_str(".*");
-                i += 2;
-            }
-            '*' => {
-                escaped.push_str("[^/]*");
-                i += 1;
-            }
-            '?' => {
-                escaped.push_str("[^/]");
-                i += 1;
-            }
-            c => {
-                escaped.push_str(&regex::escape(&c.to_string()));
-                i += 1;
-            }
-        }
-    }
-    Regex::new(&escaped)
+    let name = normalized_qualified.to_ascii_lowercase();
+    let symbol = normalized_symbol.to_ascii_lowercase();
+    name == symbol
+        || name
+            .strip_suffix(&symbol)
+            .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
 pub(super) fn language_label(language: Language) -> String {
@@ -209,25 +172,11 @@ pub(super) fn normalize_slashes(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-pub(super) fn node_matches_query(node: &Node, needle: &str) -> bool {
-    node.name.to_ascii_lowercase().contains(needle)
-        || node.qualified_name.to_ascii_lowercase().contains(needle)
-        || node.file_path.to_ascii_lowercase().contains(needle)
-}
-
 pub(super) fn node_kind_filter(raw: &str) -> Option<NodeKind> {
-    // Tool schema 暴露的是面向用户的短 kind；这里映射到内部枚举。
-    match raw {
-        "function" => Some(NodeKind::Function),
-        "method" => Some(NodeKind::Method),
-        "class" => Some(NodeKind::Class),
-        "interface" => Some(NodeKind::Interface),
-        "type" | "type_alias" => Some(NodeKind::TypeAlias),
-        "variable" => Some(NodeKind::Variable),
-        "route" => Some(NodeKind::Route),
-        "component" => Some(NodeKind::Component),
-        _ => None,
+    if raw == "type" {
+        return Some(NodeKind::TypeAlias);
     }
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).ok()
 }
 
 pub(super) fn node_kind_label(kind: NodeKind) -> &'static str {

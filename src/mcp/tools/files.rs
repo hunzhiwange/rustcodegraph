@@ -9,8 +9,9 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::ToolHandler;
+use super::glob_to_regex;
 use super::response::{ToolResult, error_result, text_result, truncate_output};
-use super::shared::{glob_to_regex, language_label};
+use super::shared::language_label;
 use super::validation::{not_indexed_message, unindexed_project_path_message};
 use crate::types::{FileRecord, Language};
 
@@ -47,23 +48,10 @@ pub(super) fn run(
         return text_result("No files indexed. Run `rustcodegraph index` first.");
     }
 
-    let normalized_filter = normalize_files_path_filter(path_filter);
-    let mut files = if normalized_filter.is_empty() {
-        all_files
-    } else {
-        let prefix = format!("{normalized_filter}/");
-        all_files
-            .into_iter()
-            .filter(|file| file.path == normalized_filter || file.path.starts_with(&prefix))
-            .collect::<Vec<_>>()
+    let files = match filter_indexed_files(all_files, path_filter, pattern) {
+        Ok(files) => files,
+        Err(err) => return error_result(&err),
     };
-
-    if let Some(pattern) = pattern {
-        let Ok(regex) = glob_to_regex(pattern) else {
-            return error_result("pattern must be a valid glob pattern");
-        };
-        files.retain(|file| regex.is_match(&file.path));
-    }
 
     if files.is_empty() {
         return text_result("No files found matching the criteria.");
@@ -81,6 +69,32 @@ pub(super) fn run(
         &HashSet::new(),
     );
     handler.with_worktree_notice(result, project_path)
+}
+
+pub fn filter_indexed_files(
+    all_files: Vec<FileRecord>,
+    path_filter: Option<&str>,
+    pattern: Option<&str>,
+) -> Result<Vec<FileRecord>, String> {
+    let normalized_filter = normalize_files_path_filter(path_filter);
+    let mut files = if normalized_filter.is_empty() {
+        all_files
+    } else {
+        let prefix = format!("{normalized_filter}/");
+        all_files
+            .into_iter()
+            .filter(|file| file.path == normalized_filter || file.path.starts_with(&prefix))
+            .collect::<Vec<_>>()
+    };
+
+    if let Some(pattern) = pattern {
+        let Ok(regex) = glob_to_regex(pattern) else {
+            return Err("pattern must be a valid glob pattern".to_owned());
+        };
+        files.retain(|file| regex.is_match(&file.path));
+    }
+
+    Ok(files)
 }
 
 fn normalize_files_path_filter(path_filter: Option<&str>) -> String {

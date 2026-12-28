@@ -174,6 +174,45 @@ fn explicit_index_files_updates_only_the_requested_paths() {
 }
 
 #[test]
+fn context_budget_cannot_leave_dangling_roots_or_restore_filtered_edges() {
+    let mut p = Project::new(&[(
+        "a.ts",
+        "export function startOrder(){finishOrder();}\nexport function finishOrder() {}",
+    )]);
+    p.index();
+    for n in 0..=2 {
+        let o =
+            serde_json::from_value(json!({"maxNodes":n,"searchLimit":2,"edgeKinds":["imports"]}))
+                .unwrap();
+        let g =
+            p.cg.find_relevant_context("startOrder finishOrder", Some(o));
+        assert_eq!(g.nodes.len(), n);
+        assert_eq!(g.roots.len(), n);
+        assert!(g.roots.iter().all(|id| g.nodes.contains_key(id)));
+        assert!(g.edges.iter().all(|edge| edge.kind == EdgeKind::Imports));
+    }
+}
+
+#[test]
+fn context_hierarchy_respects_requested_kinds_and_zero_depth() {
+    let mut p = Project::new(&[(
+        "a.ts",
+        "export class ParentController {}\nexport class ChildController extends ParentController {}",
+    )]);
+    p.index();
+    for options in [json!({"traversalDepth":0}), json!({"edgeKinds":["calls"]})] {
+        let mut options = options;
+        options["searchLimit"] = json!(1);
+        let g = p.cg.find_relevant_context(
+            "ChildController",
+            Some(serde_json::from_value(options).unwrap()),
+        );
+        assert_eq!(g.nodes.len(), 1);
+        assert!(g.edges.is_empty());
+    }
+}
+
+#[test]
 fn missing_module_and_nested_forwarding_recover_across_sync_and_reopen() {
     let mut p = Project::new(&[
         ("src/leaf.ts", "export function handleOrder(){return 1;}"),
@@ -209,6 +248,66 @@ fn missing_module_and_nested_forwarding_recover_across_sync_and_reopen() {
     p.sync();
     assert_eq!(p.calls("processOrder"), ["src/other.ts#handleOrder"]);
     assert!(p.cg.get_file_dependents("src/leaf.ts").is_empty());
+}
+
+#[test]
+fn sdk_reports_detected_frameworks_project_name_and_unique_routes() {
+    let mut p = Project::new(&[
+        (
+            "package.json",
+            r#"{"name":"@scope/PaymentFlow","dependencies":{"express":"*"}}"#,
+        ),
+        (
+            "app.ts",
+            r#"import express from 'express';
+const app = express();
+function getA() { return 1; }
+function getB() { return 2; }
+function getC() { return 3; }
+app.get('/alpha', getA);
+app.get('/beta', getB);
+app.get('/gamma', getC);"#,
+        ),
+    ]);
+    p.index();
+    assert!(
+        p.cg.get_detected_frameworks()
+            .iter()
+            .any(|s| s == "express")
+    );
+    assert!(p.cg.get_project_name_tokens().contains("paymentflow"));
+    let top = p.cg.get_top_route_file().unwrap();
+    assert_eq!(
+        (top.file_path.as_str(), top.route_count, top.total_routes),
+        ("app.ts", 3, 3)
+    );
+    let all = p.cg.get_routing_manifest(None).unwrap();
+    assert_eq!(all.entries.len(), 3);
+    assert_eq!(all.total_routes, 3);
+    assert_eq!(all.top_handler_file_count, 3);
+    let limited = p.cg.get_routing_manifest(Some(1)).unwrap();
+    assert_eq!(limited.total_routes, 3);
+    assert_eq!(limited.entries.len(), 1);
+    assert_eq!(limited.entries[0].handler, "getA");
+    assert_eq!(limited.entries[0].url, "GET /alpha");
+    assert!(p.cg.get_routing_manifest(Some(0)).is_none());
+}
+
+#[test]
+fn long_dependency_chain_reports_the_cycle_without_recursive_stack_growth() {
+    let mut p = Project::new(&[]);
+    let db = rusqlite::Connection::open(p.root.join(".rustcodegraph/rustcodegraph.db")).unwrap();
+    db.execute_batch("BEGIN;
+        WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM seq WHERE n<4095)
+        INSERT INTO files(path,content_hash,language,size,modified_at,indexed_at)
+          SELECT printf('file%04d.ts',n),'x','typescript',0,0,1 FROM seq;
+        INSERT INTO nodes(id,name,qualified_name,file_path,language,kind,start_line,end_line,start_column,end_column,updated_at)
+          SELECT path,path,path,path,language,'file',1,1,0,0,1 FROM files;
+        INSERT INTO edges(source,target,kind)
+          SELECT path, CASE WHEN path='file4095.ts' THEN 'file4093.ts' ELSE printf('file%04d.ts',CAST(substr(path,5,4) AS INTEGER)+1) END,'imports' FROM files;
+        COMMIT;").unwrap();
+    let cycles = p.cg.find_circular_dependencies();
+    assert_eq!(cycles, [vec!["file4093.ts", "file4094.ts", "file4095.ts"]]);
 }
 
 #[test]
@@ -250,6 +349,40 @@ fn emitted_js_paths_rebind_when_typescript_sources_appear() {
     assert_eq!(p.calls("mainEntry"), ["core.ts#serve"]);
     p.index();
     assert_eq!(p.calls("mainEntry"), ["core.ts#serve"]);
+}
+
+#[test]
+fn file_context_reports_its_own_imports_and_a_cycle_never_lists_itself_as_ancestor() {
+    let mut p = Project::new(&[
+        (
+            "a.ts",
+            "import { work } from './b'; export function entry(){work();}",
+        ),
+        ("b.ts", "export function work(){}"),
+    ]);
+    p.index();
+    let file =
+        p.cg.get_nodes_in_file("a.ts")
+            .into_iter()
+            .find(|n| n.kind == NodeKind::File)
+            .unwrap();
+    let entry = p.cg.get_nodes_by_name("entry").remove(0);
+    assert!(
+        p.cg.get_context(&file.id)
+            .unwrap()
+            .imports
+            .iter()
+            .any(|n| n.file_path == "b.ts")
+    );
+    let db = rusqlite::Connection::open(p.root.join(".rustcodegraph/rustcodegraph.db")).unwrap();
+    db.execute(
+        "INSERT INTO edges(source,target,kind) VALUES(?,?,'contains')",
+        [&entry.id, &file.id],
+    )
+    .unwrap();
+    let ancestors = p.cg.get_ancestors(&entry.id);
+    assert_eq!(ancestors.len(), 1);
+    assert_eq!(ancestors[0].id, file.id);
 }
 
 #[test]

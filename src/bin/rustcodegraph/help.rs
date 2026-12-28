@@ -154,6 +154,11 @@ pub fn command_specs() -> Vec<CliCommandSpec> {
                     None,
                 ),
                 opt("--offset <number>", "File mode start line", None),
+                opt(
+                    "--line <number>",
+                    "Select the definition at or near this line",
+                    None,
+                ),
                 opt("--limit <number>", "File mode line limit", None),
                 opt("--symbols-only", "File mode symbol map only", None),
             ],

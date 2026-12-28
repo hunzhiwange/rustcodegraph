@@ -17,6 +17,10 @@
 - Incremental sync now follows changes through re-export chains and reconnects relative imports when a missing module appears.
 - TypeScript imports written with an emitted JavaScript extension now resolve to the source file.
 - Selecting files through the Rust SDK now leaves unrelated files untouched.
+- Context queries respect depth, node and relationship filters even when adding type information or trimming results.
+- The Rust SDK now reports project names, detected frameworks and route summaries without counting duplicate handler links.
+- Circular dependency checks can now finish on deep file chains without exhausting the thread stack.
+- File context now includes the file’s own imports and cyclic containment no longer lists a symbol as its own ancestor.
 - Each MCP client now keeps its own tool selection when sharing a daemon.
 - MCP clients in the same project now share a background file watcher so slow registration no longer blocks tool requests.
 - Closing MCP input now lets pending replies finish, and an interrupted request gets a retry message if the shared daemon disconnects.
@@ -24,6 +28,15 @@
 - Standalone installations now identify the running version consistently even in projects with an unrelated package.json.
 - An unresponsive daemon now triggers local processing after one handshake deadline.
 - Shared daemons now release disconnected clients and protect active requests from idle shutdown.
+- Type hierarchies now include both ancestors and descendants without mixing in sibling classes.
+- Call and impact queries use the shortest route to each symbol so a longer route no longer hides dependents inside the requested depth.
+- Callers no longer include matches inferred from comments, string literals, or unrelated declarations.
+- Rust call queries avoid unrelated methods when the arguments conflict or only the filename matches the receiver.
+- Search respects path and name filters before pagination and avoids repeating exact matches on later pages.
+- CLI text and JSON queries now honor file and symbol filters consistently, including when one filename ends with another filename.
+- `rustcodegraph affected` respects custom test globs and follows imports and constructor calls when selecting affected tests.
+- Single-line declarations no longer include the source of the next function.
+- MCP clients now see the supported search and graph options and receive responses to requests sent while the workspace is being resolved.
 - MCP tool selection now applies consistently to status requests and the legacy search alias.
 - Project commands now honor `-p` and `--path` so you can run them from another project without changing its index.
 - `rustcodegraph init` now leaves a locked or unreadable database intact and reports the problem.

@@ -10,8 +10,39 @@ use serde_json::Value;
 
 use super::ToolHandler;
 use super::response::{ToolResult, text_result};
-use super::shared::{node_kind_filter, node_kind_label, node_matches_query, normalize_slashes};
+use super::shared::{node_kind_filter, node_kind_label, normalize_slashes};
 use super::validation::{not_indexed_message, unindexed_project_path_message};
+
+/// Shared result selection for text and structured CLI output.
+pub fn search_symbol_nodes(
+    cg: &mut crate::CodeGraph,
+    query: &str,
+    kind: Option<&str>,
+    limit: usize,
+) -> Vec<crate::Node> {
+    let kinds = match kind {
+        Some(raw) => match node_kind_filter(raw) {
+            Some(kind) => Some(vec![kind]),
+            None => return Vec::new(),
+        },
+        None => None,
+    };
+    cg.search_nodes(
+        query,
+        Some(crate::SearchOptions {
+            kinds,
+            limit: Some(limit as u64),
+            languages: None,
+            include_patterns: None,
+            exclude_patterns: None,
+            offset: None,
+            case_sensitive: None,
+        }),
+    )
+    .into_iter()
+    .map(|hit| hit.node)
+    .collect()
+}
 
 pub(super) fn run(
     handler: &mut ToolHandler,
@@ -32,31 +63,17 @@ pub(super) fn run(
         .get("query")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let needle = query.to_ascii_lowercase();
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(10)
         .clamp(1, 100) as usize;
-    let kind = args
-        .get("kind")
-        .and_then(Value::as_str)
-        .and_then(node_kind_filter);
-
-    let mut nodes = if let Some(kind) = kind {
-        // kind 过滤走全量 kind 查询再做轻量匹配；FTS 搜索本身不知道工具层的
-        // 简化 kind 别名。
-        cg.get_nodes_by_kind(kind)
-            .into_iter()
-            .filter(|node| node_matches_query(node, &needle))
-            .collect::<Vec<_>>()
-    } else {
-        cg.search_nodes(query, None)
-            .into_iter()
-            .map(|result| result.node)
-            .collect::<Vec<_>>()
-    };
-    nodes.truncate(limit);
+    let nodes = search_symbol_nodes(
+        &mut cg,
+        query,
+        args.get("kind").and_then(Value::as_str),
+        limit,
+    );
     // 只把实际展示到结果里的文件交给 staleness 检查，避免无关 pending 文件污染
     // 一个定位型工具的输出。
     let referenced_files = nodes

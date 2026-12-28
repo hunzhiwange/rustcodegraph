@@ -36,22 +36,3 @@ pub(crate) fn grouped_counts(
     }
     Ok(out)
 }
-
-pub(crate) fn parse_enum<T>(raw: &str, field: &str) -> Result<T, String>
-where
-    T: serde::de::DeserializeOwned,
-{
-    // 从 DB 字符串走 serde，保持 Rust/JSON/SQLite 三端命名一致。
-    serde_json::from_value(serde_json::Value::String(raw.to_owned()))
-        .map_err(|err| format!("invalid {field} value `{raw}`: {err}"))
-}
-
-pub(crate) fn parse_json_optional<T>(raw: Option<String>, field: &str) -> Result<Option<T>, String>
-where
-    T: serde::de::DeserializeOwned,
-{
-    raw.map(|value| {
-        serde_json::from_str(&value).map_err(|err| format!("failed to parse {field}: {err}"))
-    })
-    .transpose()
-}

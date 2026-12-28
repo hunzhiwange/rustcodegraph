@@ -1,5 +1,9 @@
 use super::*;
 
+// Preserve the normal SDK/explore search pool (100 hits, 5x candidates).
+// Fixed boundaries keep a new page from re-ranking already returned hits.
+const RANK_WINDOW: usize = 500;
+
 // 搜索路径面向 agent 的“先找符号再扩上下文”工作流：优先 FTS，
 // 再逐级降级到 LIKE/fuzzy，并在最后用路径与节点类型重新排序。
 impl<'db> QueryBuilder<'db> {
@@ -11,57 +15,78 @@ impl<'db> QueryBuilder<'db> {
     ) -> SqliteResult<Vec<SearchResult>> {
         let limit = options.limit.unwrap_or(100) as usize;
         let offset = options.offset.unwrap_or(0) as usize;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let parsed = parse_query(query);
+        let text = &parsed.text;
+        let mut filters = SearchFilters::default();
+        let mut kinds = options.kinds.unwrap_or_default();
+        kinds.extend(parsed.kinds);
+        let mut languages = options.languages.unwrap_or_default();
+        languages.extend(parsed.languages);
+        append_kind_language_filters(
+            &mut filters.sql,
+            &mut filters.params,
+            "nodes.kind",
+            "nodes.language",
+            &Some(kinds),
+            &Some(languages),
+        )?;
+        let case_sensitive = options.case_sensitive.unwrap_or(false);
+        filters.substring(self.db, "file_path", &parsed.path_filters, case_sensitive)?;
+        filters.substring(self.db, "name", &parsed.name_filters, case_sensitive)?;
+        if case_sensitive && !text.is_empty() {
+            filters
+                .sql
+                .push_str(" AND (instr(nodes.name, ?) > 0 OR instr(nodes.qualified_name, ?) > 0)");
+            filters
+                .params
+                .extend([SqliteValue::from(text), SqliteValue::from(text)]);
+        }
+        let includes = compile_patterns(options.include_patterns)?;
+        let excludes = compile_patterns(options.exclude_patterns)?;
+        if !includes.is_empty() || !excludes.is_empty() {
+            // Match the distinct paths once, then constrain every search pass
+            // with the same set. Ordinary symbol searches skip this query.
+            let mut paths = self
+                .db
+                .prepare("SELECT DISTINCT file_path FROM nodes")?
+                .text_column("file_path")?;
+            paths.retain(|p| {
+                (includes.is_empty() || includes.iter().any(|r| r.is_match(p)))
+                    && !excludes.iter().any(|r| r.is_match(p))
+            });
+            if paths.is_empty() {
+                return Ok(Vec::new());
+            }
+            filters.include_values("file_path", &paths)?;
+        }
 
-        // 查询串里的 kind:/lang: 过滤和 API options 取并集，调用方可以
-        // 提供默认范围，用户文本也能临时收窄范围。
-        let kinds = if parsed.kinds.is_empty() {
-            options.kinds.clone()
-        } else {
-            Some(
-                options
-                    .kinds
-                    .clone()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .chain(parsed.kinds.clone())
-                    .collect::<HashSet<_>>()
-                    .into_iter()
-                    .collect(),
-            )
-        };
-        let languages = if parsed.languages.is_empty() {
-            options.languages.clone()
-        } else {
-            Some(
-                options
-                    .languages
-                    .clone()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .chain(parsed.languages.clone())
-                    .collect::<HashSet<_>>()
-                    .into_iter()
-                    .collect(),
-            )
-        };
-
-        let text = parsed.text.clone();
-        let mut results = if text.is_empty() {
-            self.search_all_by_filters(kinds.clone(), languages.clone(), limit * 5)?
-        } else {
-            self.search_nodes_fts(&text, kinds.clone(), languages.clone(), limit, offset)?
-        };
-
+        // An empty text query is a filtered listing, already ordered in SQL.
+        if text.is_empty() {
+            return self.search_all_by_filters(&filters, limit, offset);
+        }
+        // Offset belongs to the final ranked list. Applying it inside each
+        // backend can reinsert an earlier exact hit or switch to fuzzy matches
+        // when the requested page is past the end.
+        let window = limit
+            .saturating_add(offset)
+            .div_ceil(RANK_WINDOW)
+            .saturating_mul(RANK_WINDOW);
+        let mut results = self.search_nodes_fts(text, &filters, window)?;
         if results.is_empty() && text.len() >= 2 {
-            results =
-                self.search_nodes_like(&text, kinds.clone(), languages.clone(), limit, offset)?;
+            results = self.search_nodes_like(text, &filters, window)?;
         }
         if results.is_empty() && text.len() >= 3 {
-            results = self.search_nodes_fuzzy(&text, kinds.clone(), languages.clone(), limit)?;
+            results = self.search_nodes_fuzzy(text, &filters, window)?;
         }
 
-        if !results.is_empty() && !query.is_empty() {
+        if !results.is_empty() {
+            // Exact matches always participate in the first window. If an
+            // exact hit also occurs later, skip its second occurrence only
+            // after ranking so it cannot move a window boundary.
+            let mut later = results.split_off(results.len().min(RANK_WINDOW));
             // FTS 对短精确 token 有时会因分词/前缀规则漏掉直接命名的符号。
             // 补一轮大小写不敏感 exact name，避免 agent 搜一个函数名却看不到
             // 完全同名定义。
@@ -73,18 +98,11 @@ impl<'db> QueryBuilder<'db> {
                 .iter()
                 .map(|result| result.score)
                 .fold(f64::NEG_INFINITY, f64::max);
-            for term in query.split_whitespace().filter(|term| term.len() >= 2) {
+            for term in text.split_whitespace().filter(|term| term.len() >= 2) {
                 let mut sql = "SELECT * FROM nodes WHERE name = ? COLLATE NOCASE".to_string();
                 let mut params = vec![SqliteValue::from(term)];
-                append_kind_language_filters(
-                    &mut sql,
-                    &mut params,
-                    "kind",
-                    "language",
-                    &kinds,
-                    &languages,
-                )?;
-                sql.push_str(" LIMIT 20");
+                filters.append(&mut sql, &mut params);
+                sql.push_str(" ORDER BY file_path, start_line, id LIMIT 20");
                 let mut stmt = self.db.prepare(&sql)?;
                 for row in stmt.all(SqliteParams::positional(params))? {
                     let node = row_to_node(&row)?;
@@ -97,13 +115,11 @@ impl<'db> QueryBuilder<'db> {
                     }
                 }
             }
-        }
 
-        if !results.is_empty() && (!text.is_empty() || !query.is_empty()) {
             // FTS 的 bm25 只知道文本匹配；这里叠加“节点类型、路径相关性、
             // 名称匹配度”，让返回顺序更接近代码导航场景。
-            let scoring_query = if text.is_empty() { query } else { &text };
-            for result in &mut results {
+            let scoring_query = text;
+            for result in results.iter_mut().chain(&mut later) {
                 result.score += kind_bonus(result.node.kind)
                     + score_path_relevance(
                         &result.node.file_path,
@@ -112,56 +128,39 @@ impl<'db> QueryBuilder<'db> {
                     )
                     + name_match_bonus(&result.node.name, scoring_query);
             }
-            results.sort_by(|a, b| b.score.total_cmp(&a.score));
-            if results.len() > limit {
-                results.truncate(limit);
+            let rank = |a: &SearchResult, b: &SearchResult| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.node.name.cmp(&b.node.name))
+                    .then_with(|| a.node.file_path.cmp(&b.node.file_path))
+                    .then_with(|| a.node.start_line.cmp(&b.node.start_line))
+                    .then_with(|| a.node.id.cmp(&b.node.id))
+            };
+            results.sort_by(rank);
+            for chunk in later.chunks_mut(RANK_WINDOW) {
+                chunk.sort_by(rank);
             }
+            results.extend(
+                later
+                    .into_iter()
+                    .filter(|r| !existing_ids.contains(&r.node.id)),
+            );
         }
-
-        if !parsed.path_filters.is_empty() {
-            let lowered = parsed
-                .path_filters
-                .iter()
-                .map(|path| path.to_lowercase())
-                .collect::<Vec<_>>();
-            results.retain(|result| {
-                let file_path = result.node.file_path.to_lowercase();
-                lowered.iter().any(|path| file_path.contains(path))
-            });
-        }
-        if !parsed.name_filters.is_empty() {
-            let lowered = parsed
-                .name_filters
-                .iter()
-                .map(|name| name.to_lowercase())
-                .collect::<Vec<_>>();
-            results.retain(|result| {
-                let name = result.node.name.to_lowercase();
-                lowered.iter().any(|filter| name.contains(filter))
-            });
-        }
-
-        Ok(results)
+        Ok(results.into_iter().skip(offset).take(limit).collect())
     }
 
     fn search_all_by_filters(
         &mut self,
-        kinds: Option<Vec<NodeKind>>,
-        languages: Option<Vec<Language>>,
+        filters: &SearchFilters,
         limit: usize,
+        offset: usize,
     ) -> SqliteResult<Vec<SearchResult>> {
         let mut sql = "SELECT * FROM nodes WHERE 1=1".to_string();
         let mut params = Vec::new();
-        append_kind_language_filters(
-            &mut sql,
-            &mut params,
-            "kind",
-            "language",
-            &kinds,
-            &languages,
-        )?;
-        sql.push_str(" ORDER BY name LIMIT ?");
-        params.push(SqliteValue::from(limit));
+        filters.append(&mut sql, &mut params);
+        sql.push_str(" ORDER BY name, file_path, start_line, id LIMIT ? OFFSET ?");
+        params.push(sql_limit(limit));
+        params.push(sql_limit(offset));
         let mut stmt = self.db.prepare(&sql)?;
         stmt.all(SqliteParams::positional(params))?
             .into_iter()
@@ -178,8 +177,7 @@ impl<'db> QueryBuilder<'db> {
     fn search_nodes_fuzzy(
         &mut self,
         text: &str,
-        kinds: Option<Vec<NodeKind>>,
-        languages: Option<Vec<Language>>,
+        filters: &SearchFilters,
         limit: usize,
     ) -> SqliteResult<Vec<SearchResult>> {
         // fuzzy 是最后兜底，候选来自 DISTINCT name；先按编辑距离缩小名字集合，
@@ -198,9 +196,9 @@ impl<'db> QueryBuilder<'db> {
                 }
             })
             .collect::<Vec<_>>();
-        candidates.sort_by_key(|(_, dist)| *dist);
+        candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
-        let followup_cap = std::cmp::max(limit * 2, 50);
+        let followup_cap = limit.saturating_mul(2).max(50);
         let mut results = Vec::new();
         let mut seen = HashSet::new();
         for (name, dist) in candidates.into_iter().take(followup_cap) {
@@ -209,15 +207,9 @@ impl<'db> QueryBuilder<'db> {
             }
             let mut sql = "SELECT * FROM nodes WHERE name = ?".to_string();
             let mut params = vec![SqliteValue::from(name)];
-            append_kind_language_filters(
-                &mut sql,
-                &mut params,
-                "kind",
-                "language",
-                &kinds,
-                &languages,
-            )?;
-            sql.push_str(" LIMIT 5");
+            filters.append(&mut sql, &mut params);
+            sql.push_str(" ORDER BY file_path, start_line, id LIMIT ?");
+            params.push(sql_limit(limit));
             let mut stmt = self.db.prepare(&sql)?;
             for row in stmt.all(SqliteParams::positional(params))? {
                 let node = row_to_node(&row)?;
@@ -240,10 +232,8 @@ impl<'db> QueryBuilder<'db> {
     fn search_nodes_fts(
         &mut self,
         query: &str,
-        kinds: Option<Vec<NodeKind>>,
-        languages: Option<Vec<Language>>,
+        filters: &SearchFilters,
         limit: usize,
-        offset: usize,
     ) -> SqliteResult<Vec<SearchResult>> {
         // FTS5 语法对引号、运算符和冒号很敏感；先把用户输入降成安全的
         // 前缀 OR 查询，失败时返回空结果让 LIKE 路径接手。
@@ -266,7 +256,6 @@ impl<'db> QueryBuilder<'db> {
             return Ok(Vec::new());
         }
 
-        let fts_limit = std::cmp::max(limit * 5, 100);
         let mut sql = r#"
       SELECT nodes.*, bm25(nodes_fts, 0, 20, 5, 1, 2) as score
       FROM nodes_fts
@@ -275,18 +264,9 @@ impl<'db> QueryBuilder<'db> {
     "#
         .to_string();
         let mut params = vec![SqliteValue::from(fts_query)];
-        append_kind_language_filters(
-            &mut sql,
-            &mut params,
-            "nodes.kind",
-            "nodes.language",
-            &kinds,
-            &languages,
-        )?;
-        sql.push_str(" ORDER BY score LIMIT ? OFFSET ?");
-        params.push(SqliteValue::from(fts_limit));
-        params.push(SqliteValue::from(offset));
-
+        filters.append(&mut sql, &mut params);
+        sql.push_str(" ORDER BY score, nodes.file_path, nodes.start_line, nodes.id LIMIT ?");
+        params.push(sql_limit(limit));
         let mut stmt = self.db.prepare(&sql)?;
         match stmt.all(SqliteParams::positional(params)) {
             Ok(rows) => rows
@@ -310,51 +290,22 @@ impl<'db> QueryBuilder<'db> {
     fn search_nodes_like(
         &mut self,
         query: &str,
-        kinds: Option<Vec<NodeKind>>,
-        languages: Option<Vec<Language>>,
+        filters: &SearchFilters,
         limit: usize,
-        offset: usize,
     ) -> SqliteResult<Vec<SearchResult>> {
-        let mut sql = r#"
-      SELECT nodes.*,
-        CASE
-          WHEN name = ? THEN 1.0
-          WHEN name LIKE ? THEN 0.9
-          WHEN name LIKE ? THEN 0.8
-          WHEN qualified_name LIKE ? THEN 0.7
-          ELSE 0.5
-        END as score
-      FROM nodes
-      WHERE (
-        name LIKE ? OR
-        qualified_name LIKE ? OR
-        name LIKE ?
-      )
-    "#
-        .to_string();
-        let starts_with = format!("{query}%");
-        let contains = format!("%{query}%");
-        let mut params = vec![
-            SqliteValue::from(query),
-            SqliteValue::from(starts_with.clone()),
-            SqliteValue::from(contains.clone()),
-            SqliteValue::from(contains.clone()),
-            SqliteValue::from(contains.clone()),
-            SqliteValue::from(contains),
-            SqliteValue::from(starts_with),
-        ];
-        append_kind_language_filters(
-            &mut sql,
-            &mut params,
-            "kind",
-            "language",
-            &kinds,
-            &languages,
-        )?;
-        sql.push_str(" ORDER BY score DESC, length(name) ASC LIMIT ? OFFSET ?");
-        params.push(SqliteValue::from(limit));
-        params.push(SqliteValue::from(offset));
-
+        // Code identifiers often contain underscores. Treat them and percent
+        // signs literally, including in partial-name fallback searches.
+        let mut sql = "SELECT nodes.*, CASE
+          WHEN name = ?1 THEN 1.0
+          WHEN instr(lower(name), lower(?1)) = 1 THEN 0.9
+          WHEN instr(lower(name), lower(?1)) > 0 THEN 0.8
+          ELSE 0.7 END AS score FROM nodes
+          WHERE (instr(lower(name),lower(?1)) > 0 OR instr(lower(qualified_name),lower(?1)) > 0)"
+            .to_string();
+        let mut params = vec![SqliteValue::from(query)];
+        filters.append(&mut sql, &mut params);
+        sql.push_str(" ORDER BY score DESC, length(name), file_path, start_line, id LIMIT ?");
+        params.push(sql_limit(limit));
         let mut stmt = self.db.prepare(&sql)?;
         stmt.all(SqliteParams::positional(params))?
             .into_iter()
@@ -370,4 +321,87 @@ impl<'db> QueryBuilder<'db> {
             })
             .collect()
     }
+}
+
+fn sql_limit(value: usize) -> SqliteValue {
+    SqliteValue::from(i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+#[derive(Default)]
+struct SearchFilters {
+    sql: String,
+    params: Vec<SqliteValue>,
+}
+
+impl SearchFilters {
+    fn include_values(&mut self, column: &str, values: &[String]) -> SqliteResult<()> {
+        self.sql.push_str(&format!(
+            " AND nodes.{column} IN (SELECT value FROM json_each(?))"
+        ));
+        self.params.push(SqliteValue::from(
+            serde_json::to_string(values).map_err(|err| db_error(err.to_string()))?,
+        ));
+        Ok(())
+    }
+
+    fn substring(
+        &mut self,
+        db: &mut dyn SqliteDatabase,
+        column: &str,
+        values: &[String],
+        case_sensitive: bool,
+    ) -> SqliteResult<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        // SQLite lower() only folds ASCII. For case-bearing Unicode filters,
+        // fold distinct values in Rust before applying the result window.
+        if !case_sensitive
+            && values.iter().any(|v| {
+                v.chars()
+                    .any(|c| !c.is_ascii() && (c.is_uppercase() || c.is_lowercase()))
+            })
+        {
+            let needles: Vec<_> = values.iter().map(|v| v.to_lowercase()).collect();
+            let mut candidates = db
+                .prepare(&format!("SELECT DISTINCT {column} FROM nodes"))?
+                .text_column(column)?;
+            candidates.retain(|value| {
+                let folded = value.to_lowercase();
+                needles.iter().any(|needle| folded.contains(needle))
+            });
+            return self.include_values(column, &candidates);
+        }
+        self.sql.push_str(" AND (");
+        for (i, value) in values.iter().enumerate() {
+            if i > 0 {
+                self.sql.push_str(" OR ");
+            }
+            if case_sensitive {
+                self.sql.push_str(&format!("instr(nodes.{column}, ?) > 0"));
+            } else {
+                self.sql
+                    .push_str(&format!("instr(lower(nodes.{column}), lower(?)) > 0"));
+            }
+            self.params.push(SqliteValue::from(value));
+        }
+        self.sql.push(')');
+        Ok(())
+    }
+
+    fn append(&self, sql: &mut String, params: &mut Vec<SqliteValue>) {
+        sql.push_str(&self.sql);
+        params.extend_from_slice(&self.params);
+    }
+}
+
+fn compile_patterns(patterns: Option<Vec<String>>) -> SqliteResult<Vec<regex::Regex>> {
+    patterns
+        .into_iter()
+        .flatten()
+        .map(|pattern| {
+            crate::search::query_utils::glob_to_regex(&pattern)
+                .map_err(|err| db_error(format!("invalid path pattern: {err}")))
+        })
+        .collect()
 }

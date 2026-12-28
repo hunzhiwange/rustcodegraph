@@ -102,7 +102,13 @@ pub(crate) fn positional_args(args: &[String]) -> Vec<String> {
     let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
         // 手写解析时必须跳过“吃值”的 option，否则 `--path foo` 里的 foo 会被误当成命令参数。
-        if option_takes_value(arg) {
+        if option_takes_value(arg)
+            || (arg == "-f"
+                && matches!(
+                    args.first().map(String::as_str),
+                    Some("node" | "files" | "affected" | "callers" | "callees" | "impact")
+                ))
+        {
             let _ = iter.next();
             continue;
         }

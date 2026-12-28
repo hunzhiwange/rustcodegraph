@@ -53,8 +53,7 @@ impl<'db> QueryBuilder<'db> {
         FROM nodes
         WHERE kind = 'route'
         GROUP BY file_path
-        ORDER BY cnt DESC
-        LIMIT 20
+        ORDER BY cnt DESC, file_path
       "#,
         )?;
         let rows = stmt.all(SqliteParams::none())?;
@@ -99,7 +98,8 @@ impl<'db> QueryBuilder<'db> {
             self.db,
             &mut self.stmts.get_routing_manifest,
             r#"
-        SELECT
+        SELECT DISTINCT
+          r.id AS route_id, r.file_path AS route_file, r.start_line AS route_line, h.id AS handler_id,
           r.name AS url,
           h.name AS handler,
           h.file_path AS handler_file,
@@ -111,17 +111,22 @@ impl<'db> QueryBuilder<'db> {
         WHERE r.kind = 'route'
           AND e.kind IN ('references', 'calls')
           AND h.kind IN ('function', 'method', 'class')
-        ORDER BY r.file_path, r.start_line
-        LIMIT ?
+        ORDER BY route_file, route_line, route_id, handler_file, handler_line, handler_id
       "#,
         )?;
-        let rows = stmt.all(positional(vec![limit.unwrap_or(40)]))?;
+        let limit = limit.unwrap_or(40).max(0) as usize;
+        if limit == 0 {
+            return Ok(None);
+        }
+        // Rank and count the complete eligible set. A single route can have
+        // both a direct and a resolved edge to the same handler.
+        let rows = stmt.all(SqliteParams::none())?;
         let filtered = rows
             .into_iter()
             .filter(|row| {
-                row_optional_string(row, "handler_file")
-                    .map(|path| !is_low_value_file(&path))
-                    .unwrap_or(false)
+                ["route_file", "handler_file"].iter().all(|key| {
+                    row_optional_string(row, key).is_some_and(|path| !is_low_value_file(&path))
+                })
             })
             .collect::<Vec<_>>();
         // manifest 太短时通常不足以代表项目路由结构，直接省略可减少
@@ -137,12 +142,12 @@ impl<'db> QueryBuilder<'db> {
         }
         let (top_handler_file, top_handler_file_count) = file_counts
             .into_iter()
-            .max_by_key(|(_, count)| *count)
+            .max_by(|(a, ac), (b, bc)| ac.cmp(bc).then_with(|| b.cmp(a)))
             .map(|(file, count)| (Some(file), count))
             .unwrap_or((None, 0));
 
         let mut entries = Vec::new();
-        for row in &filtered {
+        for row in filtered.iter().take(limit) {
             entries.push(RoutingManifestEntry {
                 url: row_string(row, "url")?,
                 handler: row_string(row, "handler")?,

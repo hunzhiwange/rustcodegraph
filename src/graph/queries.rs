@@ -83,7 +83,10 @@ impl<'a, 'db> GraphQueryManager<'a, 'db> {
         }
 
         let mut imports = Vec::new();
-        if let Some(file_node) = ancestors.iter().find(|node| node.kind == NodeKind::File) {
+        if let Some(file_node) = std::iter::once(&focal)
+            .chain(&ancestors)
+            .find(|node| node.kind == NodeKind::File)
+        {
             for edge in self.queries.get_outgoing_edges(
                 &file_node.id,
                 Some(vec![EdgeKind::Imports]),
@@ -172,58 +175,44 @@ impl<'a, 'db> GraphQueryManager<'a, 'db> {
 
     /// Find circular file dependencies.
     pub fn find_circular_dependencies(&mut self) -> SqliteResult<Vec<Vec<String>>> {
-        // cycle 检测按文件依赖图做 DFS，使用 recursion_stack 区分“已完成访问”
-        // 和“当前路径上”，否则共享依赖会被误报为环。
-        let files = self.queries.get_all_files()?;
+        // Keep one active path on the heap. A recursive DFS both exhausted
+        // the thread stack and cloned the whole path at each dependency.
+        let mut files = self.queries.get_all_file_paths()?;
+        files.sort();
         let mut cycles = Vec::new();
         let mut visited = HashSet::new();
-        let mut recursion_stack = HashSet::new();
-
+        let mut positions = HashMap::new();
+        let mut stack = Vec::<(String, std::vec::IntoIter<String>)>::new();
         for file in files {
-            if !visited.contains(&file.path) {
-                self.find_cycles_dfs(
-                    &file.path,
-                    Vec::new(),
-                    &mut cycles,
-                    &mut visited,
-                    &mut recursion_stack,
-                )?;
+            if !visited.insert(file.clone()) {
+                continue;
+            }
+            let mut deps = self.get_file_dependencies(&file)?;
+            deps.sort();
+            positions.insert(file.clone(), 0);
+            stack.push((file, deps.into_iter()));
+            while let Some((current, children)) = stack.last_mut() {
+                let Some(child) = children.next() else {
+                    positions.remove(current);
+                    stack.pop();
+                    continue;
+                };
+                if let Some(&start) = positions.get(&child) {
+                    cycles.push(
+                        stack[start..]
+                            .iter()
+                            .map(|(name, _)| name.clone())
+                            .collect(),
+                    );
+                } else if visited.insert(child.clone()) {
+                    let mut deps = self.get_file_dependencies(&child)?;
+                    deps.sort();
+                    positions.insert(child.clone(), stack.len());
+                    stack.push((child, deps.into_iter()));
+                }
             }
         }
-
         Ok(cycles)
-    }
-
-    fn find_cycles_dfs(
-        &mut self,
-        file_path: &str,
-        path: Vec<String>,
-        cycles: &mut Vec<Vec<String>>,
-        visited: &mut HashSet<String>,
-        recursion_stack: &mut HashSet<String>,
-    ) -> SqliteResult<()> {
-        if recursion_stack.contains(file_path) {
-            if let Some(cycle_start) = path.iter().position(|p| p == file_path) {
-                cycles.push(path[cycle_start..].to_vec());
-            }
-            return Ok(());
-        }
-
-        if visited.contains(file_path) {
-            return Ok(());
-        }
-
-        visited.insert(file_path.to_string());
-        recursion_stack.insert(file_path.to_string());
-
-        for dep in self.get_file_dependencies(file_path)? {
-            let mut next_path = path.clone();
-            next_path.push(file_path.to_string());
-            self.find_cycles_dfs(&dep, next_path, cycles, visited, recursion_stack)?;
-        }
-
-        recursion_stack.remove(file_path);
-        Ok(())
     }
 
     /// Get complexity metrics for a node.

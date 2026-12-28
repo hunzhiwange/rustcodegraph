@@ -34,6 +34,8 @@ File symbol maps use names relative to the file header and group repeated names 
 
 Explore and node return indexed source and graph context in both CLI and MCP sessions.
 Use the tools listed for this session. Tool selection is per client and applies to direct calls and legacy aliases too.
+Use `file` to narrow a symbol to an indexed path or complete path suffix. Use `projectPath` to select a project. In `rustcodegraph_files`, `path` filters the directory inside that project.
+Impact lists dependents within the requested depth, excluding the starting symbol. Caller results use indexed relationships and identify the relationship on each row.
 File watching starts in the background. If automatic sync fails, results may be stale. The next eligible tool call retries the sync.
 
 Unchanged source previously sent in this session may be replaced by explicit file and line pointers; treat it as already Read. Short ranges and changed files are resent. Freed source budget is used for subsequent files; an all-repeat response still includes a useful source block.

@@ -4,21 +4,18 @@
 //! overload/monorepo 同名定义，也不把不相关调用点合并到一起。
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
-use regex::Regex;
 use serde_json::Value;
 
 use super::ToolHandler;
 use super::response::{ToolResult, text_result, truncate_output};
 use super::shared::{
-    dedupe_node_edge_rows, dedupe_nodes, edge_kind_label, file_hint_matches, node_kind_label,
-    normalize_slashes, project_file_path, same_monorepo_scope, sort_node_edge_rows,
-    sort_nodes_for_output,
+    dedupe_node_edge_rows, dedupe_nodes, edge_kind_label, narrow_to_file, node_kind_label,
+    normalize_slashes, sort_node_edge_rows, sort_nodes_for_output,
 };
 use super::validation::{not_indexed_message, unindexed_project_path_message};
-use crate::types::{EdgeKind, Node, NodeKind};
+use crate::types::{Node, NodeKind};
 
 pub(super) fn run(
     handler: &mut ToolHandler,
@@ -58,16 +55,11 @@ pub(super) fn run(
         format!("No definition found for `{symbol}`")
     } else {
         match tool_name {
-            "rustcodegraph_callers" => format_callers_output(
-                &mut cg,
-                Path::new(project_root),
-                symbol,
-                &selection,
-                1,
-                limit,
-            ),
+            "rustcodegraph_callers" => format_callers_output(&mut cg, symbol, &selection, 1, limit),
             "rustcodegraph_callees" => format_callees_output(&mut cg, symbol, &selection, 1, limit),
-            "rustcodegraph_impact" => format_impact_output(&mut cg, symbol, &selection, depth),
+            "rustcodegraph_impact" => {
+                format_impact_output(&mut cg, symbol, &selection, depth, limit)
+            }
             _ => format!("Unknown graph query tool: {tool_name}"),
         }
     };
@@ -99,10 +91,8 @@ fn select_symbol_definitions(
         .filter(is_graph_query_definition)
         .collect::<Vec<_>>();
     if nodes.is_empty() {
-        nodes = cg
-            .search_nodes(symbol, None)
+        nodes = super::shared::find_symbol_matches(cg, symbol)
             .into_iter()
-            .map(|result| result.node)
             .filter(is_graph_query_definition)
             .collect();
     }
@@ -113,11 +103,8 @@ fn select_symbol_definitions(
         return SymbolSelection { nodes, note: None };
     };
 
-    let narrowed = nodes
-        .iter()
-        .filter(|node| file_hint_matches(&node.file_path, file_hint))
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut narrowed = nodes.clone();
+    narrow_to_file(&mut narrowed, &cg.get_project_root(), file_hint);
     if !narrowed.is_empty() {
         return SymbolSelection {
             nodes: narrowed,
@@ -135,7 +122,6 @@ fn select_symbol_definitions(
 }
 fn format_callers_output(
     cg: &mut crate::CodeGraph,
-    project_root: &Path,
     symbol: &str,
     selection: &SymbolSelection,
     depth: u64,
@@ -147,7 +133,7 @@ fn format_callers_output(
             lines.push(String::new());
             lines.push(definition_heading(node));
         }
-        let callers = callers_for_definition(cg, project_root, node, depth);
+        let callers = callers_for_definition(cg, node, depth);
         if callers.is_empty() {
             lines.push("- No callers found".to_string());
         } else {
@@ -201,6 +187,7 @@ fn format_impact_output(
     symbol: &str,
     selection: &SymbolSelection,
     depth: u64,
+    limit: usize,
 ) -> String {
     let mut lines = graph_query_header("Impact", symbol, selection);
     for node in &selection.nodes {
@@ -210,7 +197,7 @@ fn format_impact_output(
         }
         let affected = impact_for_definition(cg, node, depth);
         lines.push(format!("- affects {} symbols", affected.len()));
-        for affected in affected.into_iter().take(8) {
+        for affected in affected.into_iter().take(limit) {
             lines.push(format!(
                 "  - {} `{}` at {}:{}",
                 node_kind_label(affected.kind),
@@ -256,7 +243,6 @@ fn definition_location(node: &Node) -> String {
 }
 fn callers_for_definition(
     cg: &mut crate::CodeGraph,
-    project_root: &Path,
     node: &Node,
     depth: u64,
 ) -> Vec<(Node, crate::types::Edge)> {
@@ -265,7 +251,6 @@ fn callers_for_definition(
         .into_iter()
         .map(|entry| (entry.node, entry.edge))
         .collect::<Vec<_>>();
-    supplement_source_callers(cg, project_root, node, &mut out);
     sort_node_edge_rows(&mut out);
     dedupe_node_edge_rows(&mut out);
     out
@@ -286,62 +271,13 @@ pub(super) fn callees_for_definition(
 }
 fn impact_for_definition(cg: &mut crate::CodeGraph, node: &Node, depth: u64) -> Vec<Node> {
     let impact = cg.get_impact_radius(&node.id, depth);
-    let mut out = impact.nodes.into_values().collect::<Vec<_>>();
+    let mut out = impact
+        .nodes
+        .into_values()
+        .filter(|n| n.id != node.id)
+        .collect::<Vec<_>>();
     sort_nodes_for_output(&mut out);
     out
-}
-fn supplement_source_callers(
-    cg: &mut crate::CodeGraph,
-    project_root: &Path,
-    target: &Node,
-    out: &mut Vec<(Node, crate::types::Edge)>,
-) {
-    // 图边可能漏掉简单源码调用（例如解析器尚未覆盖的语法）；这里用同 scope
-    // 的函数体文本做保守补充，只作为 callers 输出，不写回 DB。
-    if target.name.len() < 3 {
-        return;
-    }
-    let mut candidates = cg.get_nodes_by_kind(NodeKind::Function);
-    candidates.extend(cg.get_nodes_by_kind(NodeKind::Method));
-    for caller in candidates {
-        if caller.id == target.id || !same_monorepo_scope(&caller.file_path, &target.file_path) {
-            continue;
-        }
-        let source = fs::read_to_string(project_file_path(project_root, &caller.file_path))
-            .unwrap_or_default();
-        let snippet = source_lines_for_node(&source, &caller);
-        if !source_mentions_call(&snippet, &target.name) {
-            continue;
-        }
-        out.push((
-            caller,
-            crate::types::Edge {
-                source: String::new(),
-                target: target.id.clone(),
-                kind: EdgeKind::Calls,
-                metadata: None,
-                line: Some(target.start_line),
-                column: Some(0),
-                provenance: None,
-            },
-        ));
-    }
-}
-fn source_lines_for_node(source: &str, node: &Node) -> String {
-    let start = node.start_line.saturating_sub(1) as usize;
-    let end = node.end_line.max(node.start_line) as usize;
-    source
-        .lines()
-        .skip(start)
-        .take(end.saturating_sub(start).max(1))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-fn source_mentions_call(source: &str, name: &str) -> bool {
-    let Ok(re) = Regex::new(&format!(r#"(?:^|[^\w$]){}\s*\("#, regex::escape(name))) else {
-        return false;
-    };
-    re.is_match(source)
 }
 fn is_graph_query_definition(node: &Node) -> bool {
     matches!(
