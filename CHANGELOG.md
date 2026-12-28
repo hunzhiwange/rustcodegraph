@@ -17,6 +17,14 @@
 - Incremental sync now follows changes through re-export chains and reconnects relative imports when a missing module appears.
 - TypeScript imports written with an emitted JavaScript extension now resolve to the source file.
 - Selecting files through the Rust SDK now leaves unrelated files untouched.
+- Each MCP client now keeps its own tool selection when sharing a daemon.
+- MCP clients in the same project now share a background file watcher so slow registration no longer blocks tool requests.
+- Closing MCP input now lets pending replies finish, and an interrupted request gets a retry message if the shared daemon disconnects.
+- MCP sessions keep their selected workspace when switching to local processing after a daemon disconnect.
+- Standalone installations now identify the running version consistently even in projects with an unrelated package.json.
+- An unresponsive daemon now triggers local processing after one handshake deadline.
+- Shared daemons now release disconnected clients and protect active requests from idle shutdown.
+- MCP tool selection now applies consistently to status requests and the legacy search alias.
 - Project commands now honor `-p` and `--path` so you can run them from another project without changing its index.
 - `rustcodegraph init` now leaves a locked or unreadable database intact and reports the problem.
 - Rust applications can initialize an index from any working directory without a local copy of the RustCodeGraph source.
@@ -31,6 +39,7 @@
 - Saving a file during parsing no longer causes later syncs to overlook the edit.
 - Source files with invalid UTF-8 no longer prevent other changes from syncing.
 - `rustcodegraph sync` reports failed index and reference queue writes, and a later sync can finish pending references even without another edit.
+- MCP sessions retry failed startup syncs on the next code query.
 - `rustcodegraph watch` picks up changes to Git ignore and submodule rules even when filesystem notifications are delayed.
 - File watching reports startup failures, releases its resources when a project is dropped, and can restart after a backend failure.
 - Syncing a few files in an outdated index keeps the rebuild reminder visible.

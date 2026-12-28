@@ -4,7 +4,7 @@
 //! 返回工具文本而不是 JSON-RPC 错误，避免宿主 agent 因早期错误放弃 rustcodegraph。
 
 use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rustcodegraph::mcp::server_instructions::{SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS_UNINDEXED};
 use rustcodegraph::mcp::session::first_root_path;
@@ -14,10 +14,9 @@ use super::session::McpStdioSession;
 use super::wire::{McpWireFormat, read_mcp_wire_message, write_mcp_wire_message};
 use crate::rustcodegraph_cli::args::resolve_project_path;
 use crate::rustcodegraph_cli::storage::{
-    EdgeDirection, edge_matches_for_symbol, find_symbol_nodes, format_matches, format_mcp_status,
-    open_sqlite_database, query_nodes, read_files, read_node_source, read_numbered_file_range,
-    read_sqlite_stats,
+    format_mcp_status, open_sqlite_database, read_sqlite_stats,
 };
+use rustcodegraph::mcp::tools::{get_static_tools, is_tool_allowed, tools};
 
 pub(crate) fn handle_mcp_message<R: BufRead, W: Write>(
     session: &mut McpStdioSession,
@@ -33,6 +32,10 @@ pub(crate) fn handle_mcp_message<R: BufRead, W: Write>(
         return Ok(());
     };
 
+    if let Some(reply) = configured_tool_reply(&message) {
+        return write_mcp_wire_message(writer, &reply, wire);
+    }
+    let mut deferred = Vec::new();
     let response = match method {
         "initialize" => {
             session.capture_initialize_params(message.get("params"));
@@ -53,7 +56,7 @@ pub(crate) fn handle_mcp_message<R: BufRead, W: Write>(
         "tools/list" => {
             return write_mcp_wire_message(
                 writer,
-                &mcp_success(id, json!({ "tools": mcp_tool_definitions() })),
+                &mcp_success(id, json!({ "tools": tools() })),
                 wire,
             );
         }
@@ -66,57 +69,86 @@ pub(crate) fn handle_mcp_message<R: BufRead, W: Write>(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            let arguments = params
+            let mut arguments = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            if !has_mcp_project_path(&arguments)
-                && !super::session::default_project_active(&session.project_root)
-            {
-                maybe_resolve_project_from_client_roots(session, reader, writer, wire)?;
-            }
-            let tool_project_root = mcp_project_root(&session.project_root, &arguments);
-            // 每个 projectRoot 只 catch up 一次，平衡首次准确性和每次工具调用的延迟。
-            if should_catch_up_before_tool(&name) {
-                session.catch_up_once(&tool_project_root);
-            }
-            let result = if !has_mcp_project_path(&arguments)
-                && !super::session::default_project_active(&session.project_root)
-            {
-                mcp_tool_result(not_indexed_mcp_message(&session.project_root), false)
-            } else {
-                if matches!(
-                    name.as_str(),
-                    "rustcodegraph_explore" | "rustcodegraph_node"
-                ) {
-                    let mut args = arguments.as_object().cloned().unwrap_or_default();
-                    args.insert(
-                        "projectPath".to_owned(),
-                        json!(tool_project_root.to_string_lossy()),
-                    );
-                    if name == "rustcodegraph_node"
-                        && !args.contains_key("symbol")
-                        && let Some(value) = args.get("name").cloned()
-                    {
-                        args.insert("symbol".to_owned(), value);
+            let short = name.strip_prefix("rustcodegraph_").unwrap_or(&name);
+            let canonical = match short {
+                "query" => "rustcodegraph_search".to_owned(),
+                other => format!("rustcodegraph_{other}"),
+            };
+            // In the files tool, path selects a directory inside the project.
+            // Keep the legacy path alias for project selection on other tools.
+            let explicit = arguments
+                .get("projectPath")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    if short == "files" {
+                        None
+                    } else {
+                        arguments.get("path").and_then(Value::as_str)
                     }
-                    serde_json::to_value(session.tool_handler.execute(&name, &args))
-                        .map_err(|error| error.to_string())?
-                } else {
-                    match execute_mcp_tool(&session.project_root, &name, &arguments) {
-                        Ok(text) => mcp_tool_result(text, false),
-                        Err(err) => mcp_tool_result(err, true),
+                })
+                .map(str::to_owned);
+            if explicit.is_none() && !super::session::default_project_active(&session.project_root)
+            {
+                maybe_resolve_project_from_client_roots(
+                    session,
+                    reader,
+                    writer,
+                    wire,
+                    &mut deferred,
+                )?;
+            }
+            let root = explicit
+                .map(|path| resolve_project_path(Some(path)))
+                .unwrap_or_else(|| session.project_root.clone());
+            let result = if !super::session::default_project_active(&root) {
+                mcp_tool_result(not_indexed_mcp_message(&root), false)
+            } else if short == "status" {
+                match open_sqlite_database(&root).and_then(|conn| read_sqlite_stats(&conn)) {
+                    Ok(stats) => mcp_tool_result(
+                        with_mcp_index_state_notice(format_mcp_status(&stats), &root),
+                        false,
+                    ),
+                    Err(err) => mcp_tool_result(err, true),
+                }
+            } else {
+                session.catch_up_once(&root);
+                let mut args = arguments
+                    .as_object_mut()
+                    .map(std::mem::take)
+                    .unwrap_or_default();
+                args.insert("projectPath".into(), json!(root.to_string_lossy()));
+                let alias = match short {
+                    "search" | "query" | "explore" => Some(("search", "query")),
+                    "node" | "callers" | "callees" | "impact" => Some(("name", "symbol")),
+                    "files" => Some(("filter", "path")),
+                    _ => None,
+                };
+                if let Some((from, to)) = alias
+                    && !args.contains_key(to)
+                    && let Some(value) = args.remove(from)
+                {
+                    args.insert(to.to_owned(), value);
+                }
+                for key in ["limit", "depth", "offset", "line", "maxFiles", "maxDepth"] {
+                    if let Some(value) = args
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        args.insert(key.to_string(), json!(value));
                     }
                 }
+                serde_json::to_value(session.tool_handler.execute_in_session(
+                    &canonical,
+                    &args,
+                    &mut session.explore_state,
+                ))
+                .map_err(|error| error.to_string())?
             };
-            if name == "rustcodegraph_explore"
-                && result.get("isError").and_then(Value::as_bool) != Some(true)
-                && let Some(text) = result.pointer("/content/0/text").and_then(Value::as_str)
-            {
-                session
-                    .explore_state
-                    .record_response(&tool_project_root, text);
-            }
             mcp_success(id, result)
         }
         "ping" | "shutdown" => mcp_success(id, json!({})),
@@ -124,16 +156,14 @@ pub(crate) fn handle_mcp_message<R: BufRead, W: Write>(
     };
 
     write_mcp_wire_message(writer, &response, wire)?;
-    // watcher 延迟到首次响应后启动，避免 initialize 本身被文件系统初始化成本拖慢。
-    let watcher_started = if super::session::default_project_active(&session.project_root) {
-        session.start_watcher()
-    } else {
-        false
-    };
-    if method == "initialize" && super::session::default_project_active(&session.project_root) {
-        if watcher_started {
-            eprintln!("[RustCodeGraph MCP] File watcher active - graph will auto-sync on changes");
-        } else if !session.watch_enabled {
+    // The session attempts roots negotiation only once. Dispatch requests
+    // that arrived during negotiation with the now resolved project.
+    for pending in deferred {
+        handle_mcp_message(session, reader, writer, pending.value, pending.wire)?;
+    }
+    if matches!(method, "initialize" | "tools/call") {
+        session.start_watcher();
+        if method == "initialize" && !session.watch_enabled {
             eprintln!("[RustCodeGraph MCP] File watcher disabled by --no-watch");
         }
     }
@@ -145,6 +175,7 @@ fn maybe_resolve_project_from_client_roots<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     wire: McpWireFormat,
+    deferred: &mut Vec<super::wire::McpWireMessage>,
 ) -> Result<(), String> {
     if session.roots_attempted || !session.client_supports_roots {
         return Ok(());
@@ -166,8 +197,18 @@ fn maybe_resolve_project_from_client_roots<R: BufRead, W: Write>(
     )?;
 
     while let Some(message) = read_mcp_wire_message(reader)? {
+        if let Some(method) = message.value.get("method").and_then(Value::as_str) {
+            if matches!(
+                method,
+                "ping" | "tools/list" | "resources/list" | "prompts/list"
+            ) {
+                handle_mcp_message(session, reader, writer, message.value, message.wire)?;
+            } else if message.value.get("id").is_some() {
+                deferred.push(message);
+            }
+            continue;
+        }
         if message.value.get("id") != Some(&request_id_value) {
-            // 这里丢弃其它消息而不是重入 dispatch，是为了保持实现简单；只在未索引冷启动路径触发。
             continue;
         }
         if let Some(root) = message.value.get("result").and_then(first_root_path) {
@@ -177,10 +218,6 @@ fn maybe_resolve_project_from_client_roots<R: BufRead, W: Write>(
     }
 
     Ok(())
-}
-
-fn has_mcp_project_path(arguments: &Value) -> bool {
-    mcp_string_arg(arguments, &["projectPath", "path"]).is_some()
 }
 
 fn not_indexed_mcp_message(searched: &Path) -> String {
@@ -209,222 +246,38 @@ fn mcp_tool_result(text: String, is_error: bool) -> Value {
     })
 }
 
-fn mcp_tool_definitions() -> Vec<Value> {
-    // 工具名与主 MCP server 对齐，但这里 schema 保持宽松，兼容不同 host 传入额外字段。
-    vec![
-        mcp_tool_definition(
-            "rustcodegraph_query",
-            "Search indexed symbols by name.",
-            &[
-                ("search", "Search text"),
-                ("projectPath", "Optional project path"),
-            ],
-        ),
-        mcp_tool_definition(
-            "rustcodegraph_files",
-            "List indexed files.",
-            &[
-                ("filter", "Optional path filter"),
-                ("projectPath", "Optional project path"),
-            ],
-        ),
-        mcp_tool_definition(
-            "rustcodegraph_status",
-            "Show index status and counts.",
-            &[("projectPath", "Optional project path")],
-        ),
-        mcp_tool_definition(
-            "rustcodegraph_node",
-            "Show indexed source for a symbol or file.",
-            &[
-                ("name", "Symbol name"),
-                ("file", "File path"),
-                ("projectPath", "Optional project path"),
-            ],
-        ),
-        mcp_tool_definition(
-            "rustcodegraph_explore",
-            "Return relevant symbols and source snippets for a query.",
-            &[
-                ("query", "Symbol/query text"),
-                ("projectPath", "Optional project path"),
-            ],
-        ),
-        mcp_tool_definition(
-            "rustcodegraph_callers",
-            "Find functions that call a symbol.",
-            &[
-                ("symbol", "Symbol name"),
-                ("projectPath", "Optional project path"),
-            ],
-        ),
-        mcp_tool_definition(
-            "rustcodegraph_callees",
-            "Find functions a symbol calls.",
-            &[
-                ("symbol", "Symbol name"),
-                ("projectPath", "Optional project path"),
-            ],
-        ),
-        mcp_tool_definition(
-            "rustcodegraph_impact",
-            "Find callers affected by changing a symbol.",
-            &[
-                ("symbol", "Symbol name"),
-                ("depth", "Traversal depth"),
-                ("projectPath", "Optional project path"),
-            ],
-        ),
-    ]
-}
-
-fn mcp_tool_definition(name: &str, description: &str, props: &[(&str, &str)]) -> Value {
-    let mut properties = serde_json::Map::new();
-    for (name, description) in props {
-        let value = if *name == "depth" || *name == "limit" {
-            json!({ "type": "number", "description": description })
-        } else {
-            json!({ "type": "string", "description": description })
-        };
-        properties.insert((*name).to_owned(), value);
+/// The proxy has the client's environment. Answer its configured tool
+/// list and disabled calls there before project resolution or catch-up.
+/// Direct stdio uses the same check, including for status and query aliases.
+pub(crate) fn configured_tool_reply(message: &Value) -> Option<Value> {
+    let id = message.get("id")?;
+    match message.get("method")?.as_str()? {
+        "tools/list"
+            if std::env::var("RUSTCODEGRAPH_MCP_TOOLS")
+                .is_ok_and(|value| !value.trim().is_empty()) =>
+        {
+            Some(mcp_success(
+                id.clone(),
+                json!({ "tools": get_static_tools() }),
+            ))
+        }
+        "tools/call" => {
+            let name = message
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            (!is_tool_allowed(name)).then(|| {
+                mcp_success(
+                    id.clone(),
+                    mcp_tool_result(
+                        format!("Tool {name} is disabled via RUSTCODEGRAPH_MCP_TOOLS"),
+                        true,
+                    ),
+                )
+            })
+        }
+        _ => None,
     }
-    json!({
-        "name": name,
-        "description": description,
-        "inputSchema": {
-            "type": "object",
-            "properties": properties,
-            "additionalProperties": true
-        }
-    })
-}
-
-fn execute_mcp_tool(
-    project_root: &Path,
-    tool_name: &str,
-    arguments: &Value,
-) -> Result<String, String> {
-    // 接受带/不带 rustcodegraph_ 前缀的名字，便于 CLI shim 与测试直接复用同一路径。
-    let short = tool_name
-        .strip_prefix("rustcodegraph_")
-        .unwrap_or(tool_name);
-    let project_root = mcp_project_root(project_root, arguments);
-    let conn = open_sqlite_database(&project_root)?;
-    let text = match short {
-        "query" | "search" => {
-            let search = mcp_string_arg(arguments, &["search", "query"])
-                .ok_or_else(|| "missing search argument".to_owned())?;
-            let limit = mcp_usize_arg(arguments, "limit").unwrap_or(10);
-            format_matches(&query_nodes(&conn, &search, None, limit)?)
-        }
-        "files" => {
-            let filter = mcp_string_arg(arguments, &["filter"]);
-            let files = read_files(&conn, filter.as_deref())?;
-            files
-                .into_iter()
-                .map(|file| file.path)
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        "status" => {
-            let stats = read_sqlite_stats(&conn)?;
-            format_mcp_status(&stats)
-        }
-        "callers" => {
-            let symbol = mcp_string_arg(arguments, &["symbol", "name"])
-                .ok_or_else(|| "missing symbol argument".to_owned())?;
-            format_matches(&edge_matches_for_symbol(
-                &conn,
-                &symbol,
-                EdgeDirection::Incoming,
-                1,
-                mcp_usize_arg(arguments, "limit").unwrap_or(20),
-            )?)
-        }
-        "callees" => {
-            let symbol = mcp_string_arg(arguments, &["symbol", "name"])
-                .ok_or_else(|| "missing symbol argument".to_owned())?;
-            format_matches(&edge_matches_for_symbol(
-                &conn,
-                &symbol,
-                EdgeDirection::Outgoing,
-                1,
-                mcp_usize_arg(arguments, "limit").unwrap_or(20),
-            )?)
-        }
-        "impact" => {
-            let symbol = mcp_string_arg(arguments, &["symbol", "name"])
-                .ok_or_else(|| "missing symbol argument".to_owned())?;
-            format_matches(&edge_matches_for_symbol(
-                &conn,
-                &symbol,
-                EdgeDirection::Incoming,
-                mcp_usize_arg(arguments, "depth").unwrap_or(2),
-                mcp_usize_arg(arguments, "limit").unwrap_or(50),
-            )?)
-        }
-        "node" => {
-            if let Some(file) = mcp_string_arg(arguments, &["file", "path"]) {
-                read_numbered_file_range(
-                    &project_root,
-                    &file,
-                    mcp_usize_arg(arguments, "offset").unwrap_or(1),
-                    mcp_usize_arg(arguments, "limit").unwrap_or(120),
-                )?
-            } else {
-                let name = mcp_string_arg(arguments, &["name", "symbol"])
-                    .ok_or_else(|| "missing name or file argument".to_owned())?;
-                let matches = find_symbol_nodes(&conn, &name)?;
-                let mut out = Vec::new();
-                // 多个重名符号一次返回前几个候选的源码，减少 agent 为消歧再读文件的机会。
-                for node in matches
-                    .iter()
-                    .take(mcp_usize_arg(arguments, "limit").unwrap_or(3))
-                {
-                    out.push(format!(
-                        "{} `{}` at {}:{}\n{}",
-                        node.kind,
-                        node.name,
-                        node.file_path,
-                        node.start_line,
-                        read_node_source(&project_root, node, 30)?
-                    ));
-                }
-                out.join("\n\n")
-            }
-        }
-        "explore" => {
-            let query = mcp_string_arg(arguments, &["query", "search"])
-                .ok_or_else(|| "missing query argument".to_owned())?;
-            let matches = query_nodes(
-                &conn,
-                &query,
-                None,
-                mcp_usize_arg(arguments, "limit").unwrap_or(5),
-            )?;
-            let mut out = vec![format!("# RustCodeGraph Explore: {query}")];
-            for node in &matches {
-                out.push(format!(
-                    "## {} `{}` at {}:{}\n{}",
-                    node.kind,
-                    node.name,
-                    node.file_path,
-                    node.start_line,
-                    read_node_source(&project_root, node, 30)?
-                ));
-            }
-            out.join("\n\n")
-        }
-        _ => return Err(format!("unknown RustCodeGraph tool: {tool_name}")),
-    };
-    Ok(with_mcp_index_state_notice(text, &project_root))
-}
-
-fn should_catch_up_before_tool(tool_name: &str) -> bool {
-    let short = tool_name
-        .strip_prefix("rustcodegraph_")
-        .unwrap_or(tool_name);
-    !matches!(short, "status")
 }
 
 fn with_mcp_index_state_notice(text: String, project_root: &Path) -> String {
@@ -460,30 +313,4 @@ fn with_mcp_index_state_notice(text: String, project_root: &Path) -> String {
     format!(
         "⚠️ Some files were edited since the last index sync and may be stale in this response:\n{files}{suffix}\nThese files are waiting for the next batch sync; the watcher will refresh the graph automatically. Treat only those entries as possibly stale until that batch sync completes.\n\n{text}"
     )
-}
-
-fn mcp_project_root(default_root: &Path, arguments: &Value) -> PathBuf {
-    mcp_string_arg(arguments, &["projectPath", "path"])
-        .map(|path| resolve_project_path(Some(path)))
-        .unwrap_or_else(|| default_root.to_path_buf())
-}
-
-fn mcp_string_arg(arguments: &Value, names: &[&str]) -> Option<String> {
-    names.iter().find_map(|name| {
-        arguments
-            .get(*name)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    })
-}
-
-fn mcp_usize_arg(arguments: &Value, name: &str) -> Option<usize> {
-    arguments
-        .get(name)
-        .and_then(|value| {
-            value
-                .as_u64()
-                .or_else(|| value.as_str()?.parse::<u64>().ok())
-        })
-        .map(|value| value as usize)
 }

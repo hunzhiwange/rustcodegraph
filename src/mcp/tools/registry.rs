@@ -243,7 +243,7 @@ pub(super) fn tool_allowlist() -> Option<HashSet<String>> {
     if set.is_empty() { None } else { Some(set) }
 }
 
-pub(super) fn is_tool_allowed(name: &str) -> bool {
+pub fn is_tool_allowed(name: &str) -> bool {
     tool_allowlist()
         .map(|allow| allow.contains(&short_tool_name(name)))
         .unwrap_or(true)
@@ -254,9 +254,11 @@ pub(super) fn mcp_tools_env_raw() -> Result<String, env::VarError> {
 }
 
 pub(super) fn short_tool_name(name: &str) -> String {
-    name.strip_prefix("rustcodegraph_")
-        .unwrap_or(name)
-        .to_string()
+    match name.strip_prefix("rustcodegraph_").unwrap_or(name) {
+        "query" => "search",
+        name => name,
+    }
+    .to_owned()
 }
 
 fn tool(

@@ -216,6 +216,7 @@ mod shared_mcp_daemon_issue_411 {
         }
     }
 
+    #[track_caller]
     fn wait_for_response(server: &SpawnedServer, root: &Path, id: i64, timeout_ms: u64) -> Value {
         let timeout_ms = test_timeout_ms(timeout_ms);
         let started = Instant::now();
@@ -478,6 +479,194 @@ mod shared_mcp_daemon_issue_411 {
         let _ = handle.join();
     }
 
+    // A controlled peer makes the disconnect interval deterministic without
+    // depending on when the OS schedules the real daemon's response.
+    #[cfg(unix)]
+    type TestListener = std::os::unix::net::UnixListener;
+    #[cfg(windows)]
+    type TestListener = std::net::TcpListener;
+
+    fn test_listener(path: &Path) -> TestListener {
+        #[cfg(unix)]
+        let address = path;
+        #[cfg(windows)]
+        let address = rustcodegraph::mcp::daemon_paths::daemon_loopback_addr(path);
+        let listener = TestListener::bind(address).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    }
+
+    #[test]
+    fn closing_stdin_drains_all_accepted_requests() {
+        let mut h = Harness::new();
+        let server = h.spawn(&[]);
+        send_initialize(&mut h.servers[server].child, &h.project.root_uri(), 1);
+        wait_for_response(&h.servers[server], h.project.real_root(), 1, 10_000);
+        for id in 2..=9 {
+            send_message(
+                &mut h.servers[server].child,
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/list"}),
+            );
+        }
+        drop(h.servers[server].child.stdin.take());
+        wait_for(|| h.servers[server].child.try_wait().unwrap(), 10_000);
+        wait_for(|| find_response(&h.servers[server].stdout_lines(), 9), 2000);
+        let output = h.servers[server].stdout_lines();
+        for id in 1..=9 {
+            assert!(find_response(&output, id).unwrap().get("result").is_some());
+        }
+    }
+
+    #[test]
+    fn disconnected_in_flight_call_receives_a_reply_and_preserves_the_initialized_root() {
+        let mut h = Harness::new();
+        let alternate = TempProject::new();
+        fs::write(
+            alternate.temp_dir().join("other.ts"),
+            "export const other = 1;",
+        )
+        .unwrap();
+        let path = get_daemon_socket_path(h.project.real_root());
+        let listener = test_listener(&path);
+        let server = h.spawn(&[]);
+        let (mut stream, _) = wait_for(|| listener.accept().ok(), 5000);
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        writeln!(
+            stream,
+            "{}",
+            json!({"rustcodegraph":env!("CARGO_PKG_VERSION"),
+            "pid":std::process::id(), "protocol":1, "socketPath":path})
+        )
+        .unwrap();
+        let mut peer = BufReader::new(stream);
+        let mut line = String::new();
+        peer.read_line(&mut line).unwrap();
+        send_initialize(&mut h.servers[server].child, &alternate.root_uri(), 1);
+        line.clear();
+        peer.read_line(&mut line).unwrap();
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!({"id":1,"jsonrpc":"2.0","result":{}})
+        )
+        .unwrap();
+        wait_for_response(&h.servers[server], h.project.real_root(), 1, 5000);
+        send_message(
+            &mut h.servers[server].child,
+            json!({"id":"lost","jsonrpc":"2.0","method":"tools/call","params":{"name":"rustcodegraph_files","arguments":{}}}),
+        );
+        line.clear();
+        peer.read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], "lost");
+        drop(peer);
+        let lost = wait_for(
+            || {
+                h.servers[server]
+                    .stdout_lines()
+                    .iter()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .find(|m| m["id"] == "lost")
+            },
+            3000,
+        );
+        assert!(lost["error"]["message"].as_str().unwrap().contains("retry"));
+        send_message(
+            &mut h.servers[server].child,
+            json!({"id":3,"jsonrpc":"2.0","method":"tools/call",
+            "params":{"name":"rustcodegraph_files","arguments":{}}}),
+        );
+        let result = wait_for_response(&h.servers[server], h.project.real_root(), 3, 5000);
+        assert!(result.to_string().contains("other.ts"), "{result}");
+        assert_eq!(h.servers[server].stdout_lines().len(), 3);
+    }
+
+    #[test]
+    fn shared_daemon_keeps_tool_selection_local_to_each_client() {
+        let mut h = Harness::new();
+        let mut clients = Vec::new();
+        for selection in ["query", "files", ""] {
+            let i = h.spawn(&[("RUSTCODEGRAPH_MCP_TOOLS", selection)]);
+            send_initialize(&mut h.servers[i].child, &h.project.root_uri(), 1);
+            wait_for_response(&h.servers[i], h.project.real_root(), 1, 10_000);
+            clients.push(i);
+        }
+        for (i, expected_count, files_allowed) in [
+            (clients[0], 1, false),
+            (clients[1], 1, true),
+            (clients[2], 8, true),
+        ] {
+            let client = &mut h.servers[i];
+            send_message(
+                &mut client.child,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            );
+            let list = wait_for_response(client, h.project.real_root(), 2, 5000);
+            let tools = list["result"]["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), expected_count);
+            assert_eq!(
+                tools.iter().any(|t| t["name"] == "rustcodegraph_files"),
+                files_allowed
+            );
+            send_message(
+                &mut client.child,
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"rustcodegraph_files","arguments":{}}}),
+            );
+            let result = wait_for_response(client, h.project.real_root(), 3, 10_000);
+            assert_eq!(
+                result
+                    .to_string()
+                    .contains("disabled via RUSTCODEGRAPH_MCP_TOOLS"),
+                !files_allowed
+            );
+            assert!(client.stderr_contains("Attached to shared daemon"));
+        }
+        assert_eq!(count_listening_lines(h.project.real_root()), 1);
+    }
+
+    #[test]
+    fn handshake_uses_the_binary_version_even_with_an_unrelated_package_manifest() {
+        let mut h = Harness::new();
+        fs::write(
+            h.project.real_root().join("package.json"),
+            r#"{"name":"example","version":"0.1.0-foreign"}"#,
+        )
+        .unwrap();
+        let manifest = h.project.real_root().to_string_lossy().into_owned();
+        let server = h.spawn(&[("CARGO_MANIFEST_DIR", &manifest)]);
+        send_initialize(&mut h.servers[server].child, &h.project.root_uri(), 1);
+        let response = wait_for_response(&h.servers[server], h.project.real_root(), 1, 10_000);
+        assert_eq!(
+            response["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        let lock: Value = serde_json::from_str(
+            &fs::read_to_string(h.project.real_root().join(".rustcodegraph/daemon.pid")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lock["version"], env!("CARGO_PKG_VERSION"));
+        assert!(h.servers[server].stderr_contains("Attached to shared daemon"));
+    }
+
+    #[test]
+    fn silent_daemon_handshake_falls_back_within_one_deadline() {
+        let mut h = Harness::new();
+        let path = get_daemon_socket_path(h.project.real_root());
+        let listener = test_listener(&path);
+        let server = h.spawn(&[]);
+        send_initialize(&mut h.servers[server].child, &h.project.root_uri(), 1);
+        let (mut peer, _) = wait_for(|| listener.accept().ok(), 5000);
+        // Receiving a partial hello must not reset the overall deadline.
+        peer.write_all(b"{").unwrap();
+        let response = wait_for_response(&h.servers[server], h.project.real_root(), 1, 5500);
+        assert_eq!(response["result"]["serverInfo"]["name"], "rustcodegraph");
+        assert!(h.servers[server].stderr_contains("serving this session in-process"));
+        assert_eq!(count_listening_lines(h.project.real_root()), 0);
+    }
+
     // TS it: "two invocations share ONE detached daemon; both attach as proxies"
     #[test]
     fn two_invocations_share_one_detached_daemon_both_attach_as_proxies() {
@@ -595,10 +784,7 @@ mod shared_mcp_daemon_issue_411 {
 
         let first = h.spawn(&env);
         send_initialize(&mut h.servers[first].child, &h.project.root_uri(), 1);
-        wait_for(
-            || find_response(&h.servers[first].stdout_lines(), 1),
-            10_000,
-        );
+        wait_for_response(&h.servers[first], h.project.real_root(), 1, 10_000);
         wait_for(
             || read_lock_pid(h.project.real_root()).filter(|pid| *pid > 0),
             8_000,
@@ -609,10 +795,7 @@ mod shared_mcp_daemon_issue_411 {
 
         let second = h.spawn(&env);
         send_initialize(&mut h.servers[second].child, &h.project.root_uri(), 1);
-        wait_for(
-            || find_response(&h.servers[second].stdout_lines(), 1),
-            10_000,
-        );
+        wait_for_response(&h.servers[second], h.project.real_root(), 1, 10_000);
         wait_for(
             || {
                 h.servers[second]
@@ -634,10 +817,7 @@ mod shared_mcp_daemon_issue_411 {
             &mut h.servers[second].child,
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         );
-        let tools_resp = wait_for(
-            || find_response(&h.servers[second].stdout_lines(), 2),
-            10_000,
-        );
+        let tools_resp = wait_for_response(&h.servers[second], h.project.real_root(), 2, 10_000);
         assert!(tools_resp["result"]["tools"].is_array());
         assert!(
             !tools_resp["result"]["tools"]

@@ -5,10 +5,11 @@
 
 mod handler;
 mod session;
+mod watch;
 mod wire;
 
-pub(crate) use handler::handle_mcp_message;
+pub(crate) use handler::{configured_tool_reply, handle_mcp_message};
 pub(crate) use session::{
     McpStdioSession, current_parent_pid, install_mcp_ppid_watchdog, run_mcp_stdio,
 };
-pub(crate) use wire::{read_mcp_wire_message, write_mcp_wire_message};
+pub(crate) use wire::{McpWireFormat, read_mcp_wire_message, write_mcp_wire_message};

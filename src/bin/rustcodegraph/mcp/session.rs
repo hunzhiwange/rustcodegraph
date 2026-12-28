@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::watch::ProjectWatch;
 use rustcodegraph::mcp::daemon::is_process_alive;
-use rustcodegraph::mcp::engine::parse_watch_policy_from_env;
 use rustcodegraph::mcp::index::{parse_host_ppid, parse_ppid_poll_ms};
 use rustcodegraph::mcp::ppid_watchdog::{SupervisionState, supervision_lost_reason};
 use rustcodegraph::mcp::proxy::HOST_PPID_ENV;
@@ -28,8 +28,8 @@ pub(crate) struct McpStdioSession {
     pub(super) client_supports_roots: bool,
     pub(super) roots_attempted: bool,
     pub(super) next_server_request_id: u64,
-    // watcher 用 CodeGraph 持有底层文件监听；关闭 session 时必须显式 close。
-    watcher: Option<rustcodegraph::CodeGraph>,
+    watcher: Option<std::sync::Arc<ProjectWatch>>,
+    synced_during_startup: bool,
     // 同一项目每个 session 只主动 sync 一次，避免频繁工具调用反复扫文件系统。
     caught_up_roots: BTreeSet<PathBuf>,
 }
@@ -45,11 +45,12 @@ impl McpStdioSession {
             roots_attempted: false,
             next_server_request_id: 1,
             watcher: None,
+            synced_during_startup: false,
             caught_up_roots: BTreeSet::new(),
         }
     }
 
-    pub(super) fn capture_initialize_params(&mut self, params: Option<&Value>) {
+    pub(crate) fn capture_initialize_params(&mut self, params: Option<&Value>) {
         // rootUri/workspaceFolders 比启动 cwd 更可信；某些 host 会在 initialize 才提供真实项目根。
         self.client_supports_roots = params
             .and_then(|params| params.get("capabilities"))
@@ -57,35 +58,35 @@ impl McpStdioSession {
             .is_some();
 
         if let Some(path) = explicit_initialize_path(params) {
-            self.project_root = resolve_project_path(Some(path.to_string_lossy().into_owned()));
+            let root = resolve_project_path(Some(path.to_string_lossy().into_owned()));
+            if root != self.project_root {
+                self.stop_watcher();
+                self.caught_up_roots.clear();
+                self.project_root = root;
+            }
         }
     }
 
-    pub(super) fn start_watcher(&mut self) -> bool {
-        if !self.watch_enabled {
-            return false;
+    pub(super) fn start_watcher(&mut self) {
+        if self.watcher.as_ref().is_some_and(|watch| watch.finished()) {
+            self.stop_watcher();
         }
-        if self.watcher.is_some() {
-            return true;
+        if !self.watch_enabled
+            || self.watcher.is_some()
+            || rustcodegraph::sync::index::watch_disabled_reason(&self.project_root, None).is_some()
+            || !default_project_active(&self.project_root)
+        {
+            return;
         }
-        if !default_project_active(&self.project_root) {
-            return false;
+        self.watcher = ProjectWatch::acquire(&self.project_root);
+        if let Some(watch) = &self.watcher {
+            self.caught_up_roots.remove(&watch.root);
         }
-        let Ok(mut graph) = rustcodegraph::CodeGraph::open_sync(&self.project_root) else {
-            return false;
-        };
-        // 复用库层 watch 策略解析，保证 CLI MCP 和 daemon MCP 的环境变量语义一致。
-        let started = graph.watch(parse_watch_policy_from_env());
-        if started {
-            self.watcher = Some(graph);
-        }
-        started
     }
 
     pub(crate) fn stop_watcher(&mut self) {
-        if let Some(mut watcher) = self.watcher.take() {
-            watcher.close();
-        }
+        self.watcher = None;
+        self.synced_during_startup = false;
     }
 
     pub(super) fn next_roots_request_id(&mut self) -> String {
@@ -102,18 +103,46 @@ impl McpStdioSession {
         let key = project_root
             .canonicalize()
             .unwrap_or_else(|_| project_root.to_path_buf());
-        if !self.caught_up_roots.insert(key.clone()) {
+        if self.caught_up_roots.contains(&key) {
             return;
         }
-        let Ok(mut graph) = rustcodegraph::CodeGraph::open_sync(&key) else {
+        // An edit between initial catch-up and the watcher's first snapshot
+        // produces no event. Reconcile once more after the watcher is ready.
+        let starting = self
+            .watcher
+            .as_ref()
+            .is_some_and(|watch| watch.root == key && watch.starting());
+        if starting && self.synced_during_startup {
             return;
+        }
+        let mut graph = match rustcodegraph::CodeGraph::open_sync(&key) {
+            Ok(graph) => graph,
+            Err(err) => {
+                eprintln!(
+                    "[RustCodeGraph MCP] Could not open index for sync: {}",
+                    err.message()
+                );
+                return;
+            }
         };
-        let result = graph.sync(rustcodegraph::IndexOptions::default());
+        let result = graph.try_sync(rustcodegraph::IndexOptions::default());
+        graph.close();
+        let result = match result {
+            Ok(result) => result,
+            Err(err) => {
+                eprintln!("[RustCodeGraph MCP] Sync failed, will retry on next tool call: {err}");
+                return;
+            }
+        };
+        if starting {
+            self.synced_during_startup = true;
+        } else {
+            self.caught_up_roots.insert(key);
+        }
         let changed = result.files_added + result.files_modified + result.files_removed;
         if changed > 0 {
             eprintln!("[RustCodeGraph MCP] Caught up {changed} file(s) changed since last run");
         }
-        graph.close();
     }
 }
 

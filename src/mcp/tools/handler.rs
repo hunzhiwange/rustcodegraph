@@ -203,16 +203,14 @@ impl ToolHandler {
         enforce_tool_allowlist: bool,
         session: Option<&crate::mcp::explore_session_state::ExploreSessionState>,
     ) -> ToolResult {
-        // catch-up gate 在首个上下文工具调用前执行一次，用于测试/运行时等待 watcher
-        // 把刚写入的索引状态追上。status 是诊断工具，必须保持只读、低成本。
-        if should_catch_up_before_tool(tool_name) {
-            self.await_catch_up_gate();
-        }
-
         if enforce_tool_allowlist && !is_tool_allowed(tool_name) {
             return error_result(&format!(
                 "Tool {tool_name} is disabled via RUSTCODEGRAPH_MCP_TOOLS"
             ));
+        }
+        // Disabled tools and status requests must not consume the catch-up gate.
+        if should_catch_up_before_tool(tool_name) {
+            self.await_catch_up_gate();
         }
         if let Some(err) = validate_optional_path(args.get("projectPath"), "projectPath") {
             return err;

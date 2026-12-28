@@ -84,7 +84,7 @@ fn run_proxy_or_direct(root: PathBuf) -> Result<(), String> {
     let socket_path = get_daemon_socket_path(&root);
     match connect_to_matching_daemon(&socket_path)? {
         DaemonConnect::Ready(stream) => return runtime::run_proxy_session(root, stream),
-        DaemonConnect::VersionMismatch => return run_mcp_stdio_with_notice(root),
+        DaemonConnect::Fallback => return run_mcp_stdio_with_notice(root),
         DaemonConnect::Unavailable => {}
     }
 
@@ -94,7 +94,7 @@ fn run_proxy_or_direct(root: PathBuf) -> Result<(), String> {
         thread::sleep(Duration::from_millis(DAEMON_CONNECT_RETRY_DELAY_MS));
         match connect_to_matching_daemon(&socket_path)? {
             DaemonConnect::Ready(stream) => return runtime::run_proxy_session(root, stream),
-            DaemonConnect::VersionMismatch => return run_mcp_stdio_with_notice(root),
+            DaemonConnect::Fallback => return run_mcp_stdio_with_notice(root),
             DaemonConnect::Unavailable => {}
         }
     }
@@ -114,7 +114,7 @@ fn run_mcp_stdio_with_notice(root: PathBuf) -> Result<(), String> {
 
 enum DaemonConnect {
     Ready(LocalStream),
-    VersionMismatch,
+    Fallback,
     Unavailable,
 }
 
@@ -130,25 +130,28 @@ fn connect_to_matching_daemon(socket_path: &Path) -> Result<DaemonConnect, Strin
         }
         Err(err) => return Err(format!("failed to connect to daemon socket: {err}")),
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-
-    // hello 是版本兼容与协议健康检查；坏 socket/旧 daemon 都会在这里被降级成不可用。
+    // A connected socket already has an owner. If it can't finish the
+    // handshake, don't start another daemon or pay the timeout on every retry.
     let hello_line = match read_limited_line(&mut stream, 4096, Duration::from_secs(3)) {
         Ok(Some(line)) => line,
-        Ok(None) => return Ok(DaemonConnect::Unavailable),
-        Err(err) => return Err(err),
+        Ok(None) | Err(_) => return Ok(DaemonConnect::Fallback),
     };
 
     match connect_with_hello_result(&hello_line, Some(env!("CARGO_PKG_VERSION"))) {
         Ok(Some(hello)) => {
-            let _ = stream.set_read_timeout(None);
-            log_attached_daemon(socket_path, &hello);
+            if hello.protocol != 1 || Path::new(&hello.socket_path) != socket_path {
+                return Ok(DaemonConnect::Fallback);
+            }
             let host_ppid_raw = std::env::var(HOST_PPID_ENV).ok();
             let current_ppid = current_parent_pid().unwrap_or(0);
             // 把宿主和当前父进程都告诉 daemon，用于后续 liveness/PPID watchdog 判断。
-            stream
+            if stream
                 .write_all(client_hello_line(host_ppid_raw.as_deref(), current_ppid).as_bytes())
-                .map_err(|err| format!("failed to send daemon client hello: {err}"))?;
+                .is_err()
+            {
+                return Ok(DaemonConnect::Fallback);
+            }
+            log_attached_daemon(socket_path, &hello);
             Ok(DaemonConnect::Ready(stream))
         }
         Ok(None) => {
@@ -156,9 +159,9 @@ fn connect_to_matching_daemon(socket_path: &Path) -> Result<DaemonConnect, Strin
                 "[RustCodeGraph MCP] Found a daemon on {} but its version differs from ours; serving this session in-process.",
                 socket_path.display()
             );
-            Ok(DaemonConnect::VersionMismatch)
+            Ok(DaemonConnect::Fallback)
         }
-        Err(_) => Ok(DaemonConnect::Unavailable),
+        Err(_) => Ok(DaemonConnect::Fallback),
     }
 }
 
@@ -183,6 +186,8 @@ fn spawn_detached_daemon(root: &Path) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_for_stderr))
+        // Tool selection belongs to each proxy, never the first client.
+        .env_remove("RUSTCODEGRAPH_MCP_TOOLS")
         .env(RUST_DAEMON_INTERNAL_ENV, "1");
 
     // 平台差异封装在 socket::detach_command：Unix/Windows 的 detached 语义不能混在主流程里。
@@ -191,6 +196,14 @@ fn spawn_detached_daemon(root: &Path) -> Result<(), String> {
     let child = command
         .spawn()
         .map_err(|err| format!("failed to spawn shared daemon: {err}"))?;
+    // A detached child is still our child on Unix. Reap it while the
+    // launching proxy is alive, including a losing lock contender.
+    #[cfg(unix)]
+    thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+    #[cfg(not(unix))]
     drop(child);
     Ok(())
 }

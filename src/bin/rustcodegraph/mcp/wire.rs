@@ -118,11 +118,13 @@ fn write_mcp_content_length_message<W: Write>(
 }
 
 fn write_mcp_newline_message<W: Write>(writer: &mut W, response: &Value) -> Result<(), String> {
-    serde_json::to_writer(&mut *writer, response)
-        .map_err(|err| format!("failed to write JSON-RPC response: {err}"))?;
+    // Serialize before touching the socket: serde otherwise performs a
+    // separate write for each punctuation token, key and string fragment.
+    let mut frame = serde_json::to_vec(response).map_err(|err| err.to_string())?;
+    frame.push(b'\n');
     writer
-        .write_all(b"\n")
-        .map_err(|err| format!("failed to write JSON-RPC newline: {err}"))?;
+        .write_all(&frame)
+        .map_err(|err| format!("failed to write JSON-RPC response: {err}"))?;
     writer
         .flush()
         .map_err(|err| format!("failed to flush JSON-RPC response: {err}"))

@@ -6,7 +6,7 @@
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use rustcodegraph::mcp::daemon_paths::daemon_loopback_addr;
@@ -108,24 +108,31 @@ pub(super) fn read_limited_line(
     timeout: Duration,
 ) -> Result<Option<String>, String> {
     // daemon hello 是一行 JSON；限制长度和读取时间，防止半开 socket 卡住 CLI 启动。
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|err| format!("failed to set daemon hello timeout: {err}"))?;
-
+    let started = Instant::now();
     let mut line = Vec::new();
     let result = loop {
-        let mut byte = [0u8; 1];
-        match stream.read(&mut byte) {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break Ok(None);
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|err| format!("failed to set daemon hello timeout: {err}"))?;
+        // The peer waits for the client hello before any RPC can follow.
+        // Read the greeting in chunks and only reset the deadline on partial reads.
+        let mut chunk = [0u8; 512];
+        match stream.read(&mut chunk) {
             Ok(0) => break Ok(None),
-            Ok(_) => {
-                if byte[0] == b'\n' {
+            Ok(n) => {
+                let end = chunk[..n].iter().position(|&b| b == b'\n');
+                line.extend_from_slice(&chunk[..end.unwrap_or(n)]);
+                if line.len() >= max_bytes {
+                    break Err(format!("daemon hello exceeded {max_bytes} bytes"));
+                }
+                if end.is_some() {
                     break String::from_utf8(line)
                         .map(|line| Some(line.trim_end_matches('\r').to_string()))
                         .map_err(|err| format!("daemon hello was not valid UTF-8: {err}"));
-                }
-                line.push(byte[0]);
-                if line.len() >= max_bytes {
-                    break Err(format!("daemon hello exceeded {max_bytes} bytes"));
                 }
             }
             Err(err)
@@ -136,10 +143,13 @@ pub(super) fn read_limited_line(
             {
                 break Ok(None);
             }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => break Err(format!("failed to read daemon hello: {err}")),
         }
     };
 
-    let _ = stream.set_read_timeout(None);
+    stream
+        .set_read_timeout(None)
+        .map_err(|err| format!("failed to clear daemon hello timeout: {err}"))?;
     result
 }

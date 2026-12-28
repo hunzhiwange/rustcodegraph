@@ -33,6 +33,8 @@ Celery flows connect statically bound delay/apply_async calls to decorated task 
 File symbol maps use names relative to the file header and group repeated names while retaining their indexed line locations.
 
 Explore and node return indexed source and graph context in both CLI and MCP sessions.
+Use the tools listed for this session. Tool selection is per client and applies to direct calls and legacy aliases too.
+File watching starts in the background. If automatic sync fails, results may be stale. The next eligible tool call retries the sync.
 
 Unchanged source previously sent in this session may be replaced by explicit file and line pointers; treat it as already Read. Short ranges and changed files are resent. Freed source budget is used for subsequent files; an all-repeat response still includes a useful source block.
 Named flow paths reserve endpoint, call and wiring evidence before related source and caller summaries, within both file and response byte limits. Explicit uncovered anchors need another rustcodegraph_explore or rustcodegraph_node with exact names.

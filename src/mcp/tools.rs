@@ -33,7 +33,7 @@ pub use budget::{
     ExploreOutputBudget, adaptive_explore_enabled, explore_line_numbers_enabled,
     get_explore_budget, get_explore_output_budget, number_source_lines,
 };
-pub use registry::{get_static_tools, tools};
+pub use registry::{get_static_tools, is_tool_allowed, tools};
 pub use response::{
     ToolContent, ToolResult, error_result, format_degraded_banner, format_stale_banner,
     format_stale_footer, text_result, truncate_output,

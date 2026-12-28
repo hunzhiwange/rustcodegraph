@@ -72,8 +72,13 @@ fn client_info() -> Value {
 }
 
 fn spawn_server(cwd: &Path) -> SpawnedServer {
+    spawn_with_tools(cwd, "")
+}
+
+fn spawn_with_tools(cwd: &Path, tools: &str) -> SpawnedServer {
     let mut child = Command::new(BIN)
         .args(["serve", "--mcp", "--no-watch"])
+        .env("RUSTCODEGRAPH_MCP_TOOLS", tools)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -212,6 +217,83 @@ fn file_uri(path: &Path) -> String {
 
 mod mcp_project_resolution_via_roots_list_issue_196 {
     use super::*;
+
+    #[test]
+    fn configured_tools_apply_to_status_and_the_legacy_query_alias() {
+        let project = TempDir::new("codegraph-mcp-selection-");
+        fs::write(project.path().join("sample.ts"), "export const marker = 1;").unwrap();
+        let mut graph = CodeGraph::init_sync(project.path()).unwrap();
+        assert!(graph.index_all(Default::default()).success);
+        graph.close();
+        let mut child = spawn_with_tools(project.path(), "query");
+        send(
+            &mut child,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        );
+        let list = wait_for_message(&mut child.messages, |m| m["id"] == 1, 5000);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "rustcodegraph_search");
+        for (id, name) in [(2, "status"), (3, "query"), (4, "search")] {
+            send(
+                &mut child,
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":format!("rustcodegraph_{name}"),"arguments":{"query":"marker"}}}),
+            );
+            let response = wait_for_message(&mut child.messages, |m| m["id"] == id, 5000);
+            let text = response_text(&response);
+            if name == "status" {
+                assert!(
+                    text.contains("disabled via RUSTCODEGRAPH_MCP_TOOLS"),
+                    "{text}"
+                );
+            } else {
+                assert!(text.contains("sample.ts"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_catch_up_retries_in_the_same_session() {
+        let project = TempDir::new("codegraph-mcp-retry-");
+        fs::write(project.path().join("first.ts"), "export const first = 1;").unwrap();
+        let mut graph = CodeGraph::init_sync(project.path()).unwrap();
+        assert!(graph.index_all(Default::default()).success);
+        graph.close();
+        let db = rusqlite::Connection::open(project.path().join(".rustcodegraph/rustcodegraph.db"))
+            .unwrap();
+        db.execute_batch("CREATE TRIGGER block_sync BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT, 'test'); END").unwrap();
+        fs::write(project.path().join("later.ts"), "export const later = 2;").unwrap();
+        let mut child = spawn_server(project.path());
+        send(
+            &mut child,
+            json!({
+                "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25", "capabilities": {},
+                    "clientInfo": client_info(), "rootUri": file_uri(project.path()) }
+            }),
+        );
+        wait_for_message(&mut child.messages, |m| m["id"] == 0, 5000);
+        let mut files = |id: i64| {
+            send(
+                &mut child,
+                json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": "rustcodegraph_files", "arguments": {} }
+                }),
+            );
+            let reply = wait_for_message(&mut child.messages, |m| m["id"] == id, 8000);
+            response_text(&reply).to_owned()
+        };
+        let first = files(1);
+        assert!(
+            first.contains("first.ts") && !first.contains("later.ts"),
+            "{first}"
+        );
+        db.execute_batch("DROP TRIGGER block_sync").unwrap();
+        let second = files(2);
+        assert!(second.contains("later.ts"), "{second}");
+    }
 
     #[test]
     fn status_is_diagnostic_and_does_not_run_catch_up_sync() {
