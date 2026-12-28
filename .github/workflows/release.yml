@@ -93,7 +93,23 @@ jobs:
           fi
           echo "dist ran successfully"
           cat plan-dist-manifest.json
-          echo "manifest=$(jq -c "." plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
+          # Merge only the two Mac builds, including plans from older release tags.
+          # Leave the original manifest on disk for cargo-dist and recovery.
+          manifest=$(jq -c '
+            .ci.github.artifacts_matrix.include |= (
+              if . == null then . else
+                ["aarch64-apple-darwin", "x86_64-apple-darwin"] as $mac |
+                if ([.[].targets[] | select(endswith("-apple-darwin"))] | sort) != $mac
+                then error("Expected both macOS release targets") else
+                  map(if (.targets | index($mac[0])) != null then
+                        .targets = $mac |
+                        .dist_args = ("--artifacts=local " + ($mac | map("--target=" + .) | join(" ")))
+                      elif .targets == [$mac[1]] then empty
+                      else . end)
+                end
+              end
+            )' plan-dist-manifest.json)
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
       - name: Upload dist-manifest.json
         if: ${{ !inputs.source_run_id }}
         uses: actions/upload-artifact@v6

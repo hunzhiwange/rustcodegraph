@@ -1,0 +1,31 @@
+name: Retry macOS release allocation
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.path == '.github/workflows/release.yml' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-22.04
+    steps:
+      # Only execute the default branch's script, never code from the triggering run.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Retry only an unassigned macOS build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/retry_macos_release.py
