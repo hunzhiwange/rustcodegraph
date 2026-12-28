@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixes
+
+- On Windows, the shared MCP daemon now starts even when its previous port is reserved or already in use.
 
 ## [2.9.11] - 2026-12-28
 

@@ -420,20 +420,12 @@ mod shared_mcp_daemon_issue_411 {
         }
     }
 
-    #[cfg(unix)]
-    fn with_mismatched_mini_server<F>(socket_path: &Path, hello: Value, body: F)
+    fn with_mismatched_mini_server<F>(root: &Path, hello: Value, body: F)
     where
         F: FnOnce(),
     {
-        use std::os::unix::net::UnixListener;
-
-        let _ = fs::remove_file(socket_path);
-        let listener = UnixListener::bind(socket_path).unwrap_or_else(|err| {
-            panic!(
-                "failed to bind mini daemon socket {}: {err}",
-                socket_path.display()
-            )
-        });
+        let listener = test_listener(root);
+        listener.set_nonblocking(false).unwrap();
         let hello_line = format!(
             "{}\n",
             serde_json::to_string(&hello).expect("mini daemon hello should serialize")
@@ -446,37 +438,8 @@ mod shared_mcp_daemon_issue_411 {
 
         body();
         let _ = handle.join();
-        let _ = fs::remove_file(socket_path);
-    }
-
-    #[cfg(windows)]
-    fn with_mismatched_mini_server<F>(socket_path: &Path, hello: Value, body: F)
-    where
-        F: FnOnce(),
-    {
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind(rustcodegraph::mcp::daemon_paths::daemon_loopback_addr(
-            socket_path,
-        ))
-        .unwrap_or_else(|err| {
-            panic!(
-                "failed to bind mini daemon loopback for {}: {err}",
-                socket_path.display()
-            )
-        });
-        let hello_line = format!(
-            "{}\n",
-            serde_json::to_string(&hello).expect("mini daemon hello should serialize")
-        );
-        let handle = thread::spawn(move || {
-            if let Ok((mut stream, _addr)) = listener.accept() {
-                let _ = stream.write_all(hello_line.as_bytes());
-            }
-        });
-
-        body();
-        let _ = handle.join();
+        #[cfg(unix)]
+        let _ = fs::remove_file(get_daemon_socket_path(root));
     }
 
     // A controlled peer makes the disconnect interval deterministic without
@@ -486,12 +449,28 @@ mod shared_mcp_daemon_issue_411 {
     #[cfg(windows)]
     type TestListener = std::net::TcpListener;
 
-    fn test_listener(path: &Path) -> TestListener {
+    fn test_listener(root: &Path) -> TestListener {
         #[cfg(unix)]
-        let address = path;
+        let address = get_daemon_socket_path(root);
         #[cfg(windows)]
-        let address = rustcodegraph::mcp::daemon_paths::daemon_loopback_addr(path);
+        let address = (std::net::Ipv4Addr::LOCALHOST, 0);
         let listener = TestListener::bind(address).unwrap();
+        #[cfg(windows)]
+        {
+            let pid_path = rustcodegraph::mcp::daemon_paths::get_daemon_pid_path(root);
+            let mut lock = fs::read_to_string(&pid_path)
+                .map(|raw| serde_json::from_str::<Value>(&raw).unwrap())
+                .unwrap_or_else(|_| {
+                    json!({
+                        "pid": std::process::id(),
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "socketPath": get_daemon_socket_path(root),
+                        "startedAt": now_ms(),
+                    })
+                });
+            lock["loopbackPort"] = json!(listener.local_addr().unwrap().port());
+            fs::write(pid_path, lock.to_string()).unwrap();
+        }
         listener.set_nonblocking(true).unwrap();
         listener
     }
@@ -527,7 +506,7 @@ mod shared_mcp_daemon_issue_411 {
         )
         .unwrap();
         let path = get_daemon_socket_path(h.project.real_root());
-        let listener = test_listener(&path);
+        let listener = test_listener(h.project.real_root());
         let server = h.spawn(&[]);
         let (mut stream, _) = wait_for(|| listener.accept().ok(), 5000);
         stream.set_nonblocking(false).unwrap();
@@ -627,6 +606,27 @@ mod shared_mcp_daemon_issue_411 {
         assert_eq!(count_listening_lines(h.project.real_root()), 1);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn daemon_attaches_when_the_legacy_loopback_port_is_unavailable() {
+        use rustcodegraph::mcp::daemon_paths::{daemon_loopback_addr, get_daemon_pid_path};
+
+        let mut h = Harness::new();
+        let root = h.project.real_root().to_owned();
+        let legacy = daemon_loopback_addr(get_daemon_socket_path(&root));
+        // A reserved or already occupied port also satisfies the precondition.
+        let _occupied = std::net::TcpListener::bind(legacy).ok();
+        let server = h.spawn(&[]);
+        send_initialize(&mut h.servers[server].child, &h.project.root_uri(), 1);
+        wait_for_response(&h.servers[server], &root, 1, 10_000);
+        let lock: Value =
+            serde_json::from_str(&fs::read_to_string(get_daemon_pid_path(&root)).unwrap()).unwrap();
+        let port = lock["loopbackPort"].as_u64().unwrap();
+        assert!((1..=65535).contains(&port));
+        assert_ne!(port, u64::from(legacy.port()));
+        assert!(h.servers[server].stderr_contains("Attached to shared daemon"));
+    }
+
     #[test]
     fn handshake_uses_the_binary_version_even_with_an_unrelated_package_manifest() {
         let mut h = Harness::new();
@@ -654,8 +654,7 @@ mod shared_mcp_daemon_issue_411 {
     #[test]
     fn silent_daemon_handshake_falls_back_within_one_deadline() {
         let mut h = Harness::new();
-        let path = get_daemon_socket_path(h.project.real_root());
-        let listener = test_listener(&path);
+        let listener = test_listener(h.project.real_root());
         let server = h.spawn(&[]);
         send_initialize(&mut h.servers[server].child, &h.project.root_uri(), 1);
         let (mut peer, _) = wait_for(|| listener.accept().ok(), 5000);
@@ -915,7 +914,7 @@ mod shared_mcp_daemon_issue_411 {
         .expect("version-mismatch pidfile should be written");
 
         with_mismatched_mini_server(
-            &sock_path,
+            &h.project.real_root().to_owned(),
             json!({
                 "rustcodegraph": "0.0.0-mismatch",
                 "pid": 1,

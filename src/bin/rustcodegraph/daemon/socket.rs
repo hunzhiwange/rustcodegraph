@@ -1,6 +1,6 @@
 //! daemon transport 的跨平台适配层。
 //!
-//! Unix 使用 Unix domain socket；Windows 复用稳定映射的 loopback TCP 端口来承载
+//! Unix 使用 Unix domain socket；Windows 通过项目锁文件公布系统分配的 loopback TCP 端口来承载
 //! 同一套 daemon/proxy 协议，同时继续对外暴露命名管道风格的标识路径。
 
 use std::io::{self, Read};
@@ -63,7 +63,7 @@ pub(super) fn daemon_socket_may_exist(socket_path: &Path) -> bool {
 
 #[cfg(windows)]
 pub(super) fn daemon_socket_may_exist(_socket_path: &Path) -> bool {
-    // Windows 使用稳定 loopback 端口；没有 pid/socket 文件可探测时，直接尝试连接即可。
+    // connect_local_stream checks the lock and resolves the port together.
     true
 }
 
@@ -73,17 +73,30 @@ pub(super) fn daemon_socket_may_exist(_socket_path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-pub(super) fn connect_local_stream(socket_path: &Path) -> io::Result<LocalStream> {
+pub(super) fn connect_local_stream(_root: &Path, socket_path: &Path) -> io::Result<LocalStream> {
     LocalStream::connect(socket_path)
 }
 
 #[cfg(windows)]
-pub(super) fn connect_local_stream(socket_path: &Path) -> io::Result<LocalStream> {
-    LocalStream::connect(daemon_loopback_addr(socket_path))
+pub(super) fn connect_local_stream(root: &Path, socket_path: &Path) -> io::Result<LocalStream> {
+    use rustcodegraph::mcp::daemon::is_process_alive;
+    use rustcodegraph::mcp::daemon_paths::{decode_lock_info, get_daemon_pid_path};
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    let raw = std::fs::read_to_string(get_daemon_pid_path(root))?;
+    let info = decode_lock_info(&raw)
+        .filter(|info| Path::new(&info.socket_path) == socket_path && is_process_alive(info.pid))
+        .ok_or(io::ErrorKind::NotFound)?;
+    let addr = match info.loopback_port {
+        Some(0) => return Err(io::ErrorKind::NotFound.into()),
+        Some(port) => SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+        None => daemon_loopback_addr(socket_path),
+    };
+    LocalStream::connect(addr)
 }
 
 #[cfg(all(not(unix), not(windows)))]
-pub(super) fn connect_local_stream(_socket_path: &Path) -> io::Result<LocalStream> {
+pub(super) fn connect_local_stream(_root: &Path, _socket_path: &Path) -> io::Result<LocalStream> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "local daemon sockets are not implemented on this platform",

@@ -16,10 +16,8 @@ use std::time::{Duration, Instant};
 use rustcodegraph::mcp::daemon::{
     AcquireResult, ClientPeerPids, clear_stale_daemon_lock, daemon_hello, is_process_alive,
     parse_client_hello_line, peer_is_dead, resolve_client_sweep_ms, resolve_idle_timeout_ms,
-    resolve_max_idle_ms, try_acquire_daemon_lock,
+    resolve_max_idle_ms, try_acquire_daemon_lock_with_port,
 };
-#[cfg(windows)]
-use rustcodegraph::mcp::daemon_paths::daemon_loopback_addr;
 use rustcodegraph::mcp::daemon_paths::{
     decode_lock_info, get_daemon_pid_path, get_daemon_socket_path,
 };
@@ -314,9 +312,28 @@ impl RuntimeDaemonState {
 }
 
 pub(super) fn run_daemon_process(root: PathBuf) -> Result<(), String> {
+    // Keep the listener open through lock acquisition so no other process
+    // can take the advertised port. Losing launchers drop their listeners.
+    #[cfg(windows)]
+    let listener = bind_daemon_listener()?;
+    #[cfg(windows)]
+    let port = Some(
+        listener
+            .local_addr()
+            .map_err(|err| format!("failed to read daemon port: {err}"))?
+            .port(),
+    );
+    #[cfg(not(windows))]
+    let port = None;
     for _ in 0..TAKEOVER_MAX_RETRIES {
-        match try_acquire_daemon_lock(&root) {
-            AcquireResult::Acquired { .. } => return run_bound_daemon(root),
+        match try_acquire_daemon_lock_with_port(&root, port) {
+            AcquireResult::Acquired { .. } => {
+                return run_bound_daemon(
+                    root,
+                    #[cfg(windows)]
+                    listener,
+                );
+            }
             AcquireResult::Taken { existing, pid_path } => {
                 if existing
                     .as_ref()
@@ -337,8 +354,9 @@ pub(super) fn run_daemon_process(root: PathBuf) -> Result<(), String> {
     Err("could not acquire daemon lock".to_string())
 }
 
-fn run_bound_daemon(root: PathBuf) -> Result<(), String> {
+fn run_bound_daemon(root: PathBuf, #[cfg(windows)] listener: LocalListener) -> Result<(), String> {
     let state = Arc::new(RuntimeDaemonState::new(root));
+    #[cfg(not(windows))]
     let listener = match bind_daemon_listener(&state.socket_path) {
         Ok(listener) => listener,
         Err(err) => {
@@ -419,8 +437,8 @@ fn bind_daemon_listener(socket_path: &Path) -> Result<LocalListener, String> {
 }
 
 #[cfg(windows)]
-fn bind_daemon_listener(socket_path: &Path) -> Result<LocalListener, String> {
-    let addr = daemon_loopback_addr(socket_path);
+fn bind_daemon_listener() -> Result<LocalListener, String> {
+    let addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0);
     let listener = LocalListener::bind(addr)
         .map_err(|err| format!("failed to bind Windows daemon loopback {addr}: {err}"))?;
     listener

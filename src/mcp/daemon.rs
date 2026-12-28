@@ -225,6 +225,14 @@ impl Daemon {
 
 /// Atomically create the daemon pidfile with its full record already in place.
 pub fn try_acquire_daemon_lock(project_root: impl AsRef<Path>) -> AcquireResult {
+    try_acquire_daemon_lock_with_port(project_root, None)
+}
+
+/// Publish the bound Windows port in the same atomic operation as the PID.
+pub fn try_acquire_daemon_lock_with_port(
+    project_root: impl AsRef<Path>,
+    _loopback_port: Option<u16>,
+) -> AcquireResult {
     // 使用 hard_link 做原子占锁：tmp 文件先写完整 JSON，只有 link 成功的一方
     // 成为持有者，避免并发启动时读到半写 pidfile。
     let pid_path = get_daemon_pid_path(project_root.as_ref());
@@ -239,6 +247,8 @@ pub fn try_acquire_daemon_lock(project_root: impl AsRef<Path>) -> AcquireResult 
             .to_string_lossy()
             .to_string(),
         started_at: now_ms(),
+        #[cfg(windows)]
+        loopback_port: _loopback_port,
     };
 
     let tmp = pid_path.with_extension(format!("{}.tmp", std::process::id()));

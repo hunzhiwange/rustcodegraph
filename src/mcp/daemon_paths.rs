@@ -24,6 +24,9 @@ pub struct DaemonLockInfo {
     pub version: String,
     pub socket_path: String,
     pub started_at: i64,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loopback_port: Option<u16>,
 }
 
 /// Short stable identifier for a project root, used in tmpdir / pipe names.
@@ -64,7 +67,7 @@ pub fn get_daemon_pid_path(project_root: impl AsRef<Path>) -> PathBuf {
     get_code_graph_dir(project_root).join("daemon.pid")
 }
 
-/// Map a stable daemon socket path to the loopback TCP address used on Windows.
+/// Legacy Windows address for daemons started before port discovery.
 #[cfg(windows)]
 pub fn daemon_loopback_addr(socket_path: impl AsRef<Path>) -> SocketAddrV4 {
     const LOOPBACK_PORT_BASE: u16 = 30_000;
@@ -112,6 +115,8 @@ pub fn decode_lock_info(raw: &str) -> Option<DaemonLockInfo> {
             version: "unknown".to_string(),
             socket_path: String::new(),
             started_at: 0,
+            #[cfg(windows)]
+            loopback_port: None,
         })
 }
 

@@ -82,7 +82,7 @@ fn resolve_daemon_root_for_runtime(candidate: &Path) -> Option<PathBuf> {
 
 fn run_proxy_or_direct(root: PathBuf) -> Result<(), String> {
     let socket_path = get_daemon_socket_path(&root);
-    match connect_to_matching_daemon(&socket_path)? {
+    match connect_to_matching_daemon(&root, &socket_path)? {
         DaemonConnect::Ready(stream) => return runtime::run_proxy_session(root, stream),
         DaemonConnect::Fallback => return run_mcp_stdio_with_notice(root),
         DaemonConnect::Unavailable => {}
@@ -92,7 +92,7 @@ fn run_proxy_or_direct(root: PathBuf) -> Result<(), String> {
     // 后台 daemon 需要完成 socket bind 和 hello 写入；短间隔轮询比固定长 sleep 更快响应。
     for _ in 0..DAEMON_CONNECT_MAX_RETRIES {
         thread::sleep(Duration::from_millis(DAEMON_CONNECT_RETRY_DELAY_MS));
-        match connect_to_matching_daemon(&socket_path)? {
+        match connect_to_matching_daemon(&root, &socket_path)? {
             DaemonConnect::Ready(stream) => return runtime::run_proxy_session(root, stream),
             DaemonConnect::Fallback => return run_mcp_stdio_with_notice(root),
             DaemonConnect::Unavailable => {}
@@ -118,12 +118,12 @@ enum DaemonConnect {
     Unavailable,
 }
 
-fn connect_to_matching_daemon(socket_path: &Path) -> Result<DaemonConnect, String> {
+fn connect_to_matching_daemon(root: &Path, socket_path: &Path) -> Result<DaemonConnect, String> {
     if !daemon_socket_may_exist(socket_path) {
         return Ok(DaemonConnect::Unavailable);
     }
 
-    let mut stream = match connect_local_stream(socket_path) {
+    let mut stream = match connect_local_stream(root, socket_path) {
         Ok(stream) => stream,
         Err(err) if connection_failure_is_unavailable(&err) => {
             return Ok(DaemonConnect::Unavailable);
