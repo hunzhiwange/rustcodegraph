@@ -78,19 +78,15 @@ impl DatabaseConnection {
         let mut db = created.db;
         configure_connection(db.as_mut())?;
 
-        // schema 仍按源码目录读取，保留早期 TypeScript 迁移过来的文件布局；
-        // 是否改成 `include_str!` 嵌入由后续打包任务统一处理。
-        let schema_path = Path::new(file!()).with_file_name("schema.sql");
-        let schema = fs::read_to_string(&schema_path).map_err(|error| {
-            SqliteError::new(format!(
-                "failed to read schema at {}: {error}",
-                schema_path.display()
-            ))
-        })?;
-        db.exec(&schema)?;
-
-        let current_version = get_current_version(db.as_mut())?;
-        if current_version < CURRENT_SCHEMA_VERSION {
+        let existing_version = get_current_version(db.as_mut())?;
+        if existing_version > 0 {
+            run_migrations(db.as_mut(), existing_version)?;
+        }
+        // Publish the schema and its version together, even when two
+        // processes initialize the same project. SDK consumers may be
+        // running outside the crate's source checkout.
+        db.transaction(&mut |db| {
+            db.exec(include_str!("schema.sql"))?;
             let mut stmt = db.prepare(
                 "INSERT OR IGNORE INTO schema_versions (version, applied_at, description) VALUES (?, ?, ?)",
             )?;
@@ -99,7 +95,8 @@ impl DatabaseConnection {
                 SqliteValue::from(current_time_millis()),
                 SqliteValue::from("Initial schema includes all migrations"),
             ]))?;
-        }
+            Ok(())
+        })?;
 
         Ok(Self::new(db, db_path, created.backend))
     }

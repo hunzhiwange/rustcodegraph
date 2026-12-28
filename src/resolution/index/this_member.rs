@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 
+use crate::db::sqlite_adapter::SqliteResult;
 use crate::types::{EdgeKind, NodeKind};
 
 use super::helpers::supertype_bearing;
@@ -60,15 +61,22 @@ impl<'db> ReferenceResolver<'db> {
 
     pub fn resolve_deferred_this_member_refs(&mut self) -> usize {
         self.resolve_deferred_this_member_refs_with_progress(|_, _| {})
+            .unwrap_or_else(|err| {
+                crate::errors::log_error(
+                    &format!("Deferred reference resolution failed: {err}"),
+                    None,
+                );
+                0
+            })
     }
 
     pub(crate) fn resolve_deferred_this_member_refs_with_progress(
         &mut self,
         mut report: impl FnMut(usize, usize),
-    ) -> usize {
+    ) -> SqliteResult<usize> {
         let deferred = std::mem::take(&mut self.deferred_this_member_refs);
         if deferred.is_empty() {
-            return 0;
+            return Ok(0);
         }
         self.clear_caches();
         let mut resolved = Vec::new();
@@ -84,11 +92,7 @@ impl<'db> ReferenceResolver<'db> {
             else {
                 continue;
             };
-            let Some(from_node) = self
-                .queries
-                .get_node_by_id(&reference.from_node_id)
-                .unwrap_or(None)
-            else {
+            let Some(from_node) = self.queries.get_node_by_id(&reference.from_node_id)? else {
                 continue;
             };
             let class_name =
@@ -135,18 +139,12 @@ impl<'db> ReferenceResolver<'db> {
                 }
                 let mut next = Vec::new();
                 for type_node in frontier {
-                    for edge in self
-                        .queries
-                        .get_outgoing_edges(
-                            &type_node.id,
-                            Some(vec![EdgeKind::Implements, EdgeKind::Extends]),
-                            None,
-                        )
-                        .unwrap_or_default()
-                    {
-                        let Some(super_node) =
-                            self.queries.get_node_by_id(&edge.target).unwrap_or(None)
-                        else {
+                    for edge in self.queries.get_outgoing_edges(
+                        &type_node.id,
+                        Some(vec![EdgeKind::Implements, EdgeKind::Extends]),
+                        None,
+                    )? {
+                        let Some(super_node) = self.queries.get_node_by_id(&edge.target)? else {
                             continue;
                         };
                         if !seen.insert(super_node.id.clone())
@@ -154,19 +152,12 @@ impl<'db> ReferenceResolver<'db> {
                         {
                             continue;
                         }
-                        for contains in self
-                            .queries
-                            .get_outgoing_edges(
-                                &super_node.id,
-                                Some(vec![EdgeKind::Contains]),
-                                None,
-                            )
-                            .unwrap_or_default()
-                        {
-                            let Some(method) = self
-                                .queries
-                                .get_node_by_id(&contains.target)
-                                .unwrap_or(None)
+                        for contains in self.queries.get_outgoing_edges(
+                            &super_node.id,
+                            Some(vec![EdgeKind::Contains]),
+                            None,
+                        )? {
+                            let Some(method) = self.queries.get_node_by_id(&contains.target)?
                             else {
                                 continue;
                             };
@@ -199,14 +190,12 @@ impl<'db> ReferenceResolver<'db> {
             }
         }
         report(total, total);
-        if resolved.is_empty() {
-            return 0;
-        }
         let edges = self.create_edges(&resolved);
+        let ids = std::mem::take(&mut self.deferred_this_member_ids);
+        self.queries.persist_resolution_batch(&edges, &ids)?;
         if !edges.is_empty() {
-            let _ = self.queries.insert_edges(&edges);
             self.clear_caches();
         }
-        edges.len()
+        Ok(edges.len())
     }
 }

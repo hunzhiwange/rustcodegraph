@@ -672,7 +672,10 @@ mod database_connection {
             .get_schema_version()
             .expect("schema version query should succeed");
         assert!(version.is_some());
-        assert_eq!(version.expect("schema version should exist").version, 5);
+        assert_eq!(
+            version.expect("schema version should exist").version,
+            rustcodegraph::db::migrations::CURRENT_SCHEMA_VERSION as u64
+        );
 
         db.close();
     }
@@ -693,6 +696,35 @@ mod database_connection {
         assert_eq!(result, 42);
 
         db.close();
+    }
+
+    #[test]
+    fn failed_commit_releases_the_writer_for_the_next_transaction() {
+        let temp = TempDir::new("codegraph-commit");
+        let mut db = DatabaseConnection::initialize(temp.path().join("test.db")).unwrap();
+        let result = db.transaction(|tx| {
+            tx.exec(
+                "PRAGMA defer_foreign_keys = ON;
+                INSERT INTO edges(source, target, kind) VALUES ('missing', 'target', 'calls')",
+            )
+        });
+        assert!(result.is_err());
+        assert_eq!(db.transaction(|_| Ok(42)).unwrap(), 42);
+    }
+
+    #[test]
+    fn panicking_transaction_rolls_back_before_resuming_the_panic() {
+        let temp = TempDir::new("codegraph-rollback");
+        let mut db = DatabaseConnection::initialize(temp.path().join("test.db")).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = db.transaction::<()>(|tx| {
+                tx.exec("INSERT INTO project_metadata VALUES ('marker', 'during', 0)")?;
+                panic!("interrupted write")
+            });
+        }));
+        assert!(result.is_err());
+        db.transaction(|tx| tx.exec("INSERT INTO project_metadata VALUES ('marker', 'retry', 0)"))
+            .unwrap();
     }
 
     #[test]

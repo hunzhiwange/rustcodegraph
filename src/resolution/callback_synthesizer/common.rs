@@ -159,14 +159,15 @@ fn with_lines<T>(source: &str, f: impl FnOnce(&SourceLines) -> T) -> T {
         f(&cache)
     })
 }
-/// Preserve str::lines().count() on the prefix, including an unfinished final line.
-pub(super) fn prefix_line_count(source: &str, offset: usize) -> u64 {
+/// Only *completed* lines precede an offset. Counting a partial prefix as
+/// another line can attribute an inline call to the following function.
+pub(super) fn line_offset(source: &str, offset: usize) -> u64 {
     assert!(source.is_char_boundary(offset));
     with_lines(source, |index| {
-        let complete = index.newlines.partition_point(|&i| i < offset);
-        (complete + usize::from(offset > 0 && source.as_bytes()[offset - 1] != b'\n')) as u64
+        index.newlines.partition_point(|&i| i < offset) as u64
     })
 }
+
 pub(super) struct LineCacheScope;
 impl Drop for LineCacheScope {
     fn drop(&mut self) {

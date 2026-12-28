@@ -13,22 +13,22 @@ use rustcodegraph::mcp::engine::{parse_debounce_env, parse_watch_policy_from_env
 use serde_json::json;
 
 use super::super::args::{
-    CLI_NAME, command_path_arg, guard_safe_root, has_flag, option_value, path_option,
-    print_index_summary, print_sync_summary, resolve_init_path, resolve_project_path,
+    CLI_NAME, guard_safe_root, has_flag, option_value, print_index_summary, print_sync_summary,
+    project_path_arg, resolve_init_path, resolve_project_path,
 };
 use super::super::indexer::{IndexProgressRenderer, build_sqlite_index, run_cli_sync};
 use super::super::storage::{
-    database_path, initialize_sqlite_database, is_sqlite_initialized, open_sqlite_database,
+    check_sqlite_initialized, database_path, initialize_sqlite_database, open_sqlite_database,
     read_last_indexed_at, read_sqlite_stats, unix_ms_to_iso,
 };
 
 pub(crate) fn command_init(args: &[String]) -> Result<(), String> {
-    let project_root = resolve_init_path(command_path_arg(args));
+    let project_root = resolve_init_path(project_path_arg(args)?);
     guard_safe_root(&project_root, args)?;
     let should_index = has_flag(args, "-i", "--index");
     let show_progress = !has_flag(args, "-q", "--quiet");
 
-    if is_sqlite_initialized(&project_root) {
+    if check_sqlite_initialized(&project_root)? {
         println!(
             "RustCodeGraph already initialized in {}",
             project_root.display()
@@ -44,7 +44,7 @@ pub(crate) fn command_init(args: &[String]) -> Result<(), String> {
 
     let mut setup = IndexProgressRenderer::new(should_index && show_progress);
     setup.step("Initializing database", "Creating schema");
-    initialize_sqlite_database(&project_root, true)?;
+    initialize_sqlite_database(&project_root)?;
     setup.finish();
     println!("Initialized RustCodeGraph in {}", project_root.display());
 
@@ -60,11 +60,11 @@ pub(crate) fn command_init(args: &[String]) -> Result<(), String> {
 }
 
 pub(crate) fn command_index(args: &[String]) -> Result<(), String> {
-    let project_root = resolve_project_path(command_path_arg(args));
+    let project_root = resolve_project_path(project_path_arg(args)?);
     guard_safe_root(&project_root, args)?;
     let show_progress = !has_flag(args, "-q", "--quiet");
 
-    if !is_sqlite_initialized(&project_root) {
+    if !check_sqlite_initialized(&project_root)? {
         return Err(format!(
             "RustCodeGraph not initialized in {}. Run \"{CLI_NAME} init -i\" first.",
             project_root.display()
@@ -79,11 +79,11 @@ pub(crate) fn command_index(args: &[String]) -> Result<(), String> {
 }
 
 pub(crate) fn command_sync(args: &[String]) -> Result<(), String> {
-    let project_root = resolve_project_path(command_path_arg(args));
+    let project_root = resolve_project_path(project_path_arg(args)?);
     guard_safe_root(&project_root, args)?;
     let quiet = has_flag(args, "-q", "--quiet");
 
-    if !is_sqlite_initialized(&project_root) {
+    if !check_sqlite_initialized(&project_root)? {
         return Err(format!(
             "RustCodeGraph not initialized in {}. Run \"{CLI_NAME} init -i\" first.",
             project_root.display()
@@ -98,10 +98,10 @@ pub(crate) fn command_sync(args: &[String]) -> Result<(), String> {
 }
 
 pub(crate) fn command_watch(args: &[String]) -> Result<(), String> {
-    let project_root = resolve_project_path(path_option(args).or_else(|| command_path_arg(args)));
+    let project_root = resolve_project_path(project_path_arg(args)?);
     guard_safe_root(&project_root, args)?;
 
-    if !is_sqlite_initialized(&project_root) {
+    if !check_sqlite_initialized(&project_root)? {
         return Err(format!(
             "RustCodeGraph not initialized in {}. Run \"{CLI_NAME} init -i\" first.",
             project_root.display()
@@ -258,7 +258,7 @@ fn resolved_watch_timing(options: &rustcodegraph::WatchOptions) -> WatchTiming {
 }
 
 pub(crate) fn command_uninit(args: &[String]) -> Result<(), String> {
-    let project_root = resolve_project_path(command_path_arg(args));
+    let project_root = resolve_project_path(project_path_arg(args)?);
     if !has_flag(args, "-f", "--force") {
         return Err("uninit requires -f/--force in the Rust port".to_owned());
     }
@@ -278,7 +278,7 @@ pub(crate) fn command_uninit(args: &[String]) -> Result<(), String> {
 }
 
 pub(crate) fn command_unlock(args: &[String]) -> Result<(), String> {
-    let project_root = resolve_project_path(command_path_arg(args));
+    let project_root = resolve_project_path(project_path_arg(args)?);
     let lock_path = get_code_graph_dir(&project_root).join("rustcodegraph.lock");
     if !lock_path.exists() {
         println!("No lock file found at {}", lock_path.display());
@@ -304,9 +304,9 @@ fn watch_options(args: &[String]) -> Result<rustcodegraph::WatchOptions, String>
 }
 
 pub(crate) fn command_status(args: &[String]) -> Result<(), String> {
-    let project_root = resolve_project_path(command_path_arg(args));
+    let project_root = resolve_project_path(project_path_arg(args)?);
     let json_output = has_flag(args, "-j", "--json");
-    if !is_sqlite_initialized(&project_root) {
+    if !check_sqlite_initialized(&project_root)? {
         if json_output {
             // JSON 模式即使未初始化也返回机器可读状态，方便安装器和脚本做探测。
             println!(

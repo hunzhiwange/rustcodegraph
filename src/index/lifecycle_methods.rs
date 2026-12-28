@@ -4,6 +4,12 @@
 
 use super::*;
 
+impl Drop for CodeGraph {
+    fn drop(&mut self) {
+        self.unwatch();
+    }
+}
+
 impl CodeGraph {
     pub fn init(
         project_root: impl AsRef<Path>,

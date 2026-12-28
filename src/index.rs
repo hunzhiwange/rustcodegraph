@@ -50,7 +50,7 @@ pub use crate::utils::{current_watch_memory_usage_bytes, set_watch_memory_reader
 use crate::directory::{create_directory, remove_directory, validate_directory};
 use crate::extraction::extraction_version::EXTRACTION_VERSION;
 use crate::extraction::grammars::language_key;
-use crate::extraction::index::{hash_content, scan_directory};
+use crate::extraction::index::{hash_content, try_scan_directory};
 use crate::extraction::tree_sitter::extract_from_source as extract_source_now;
 use crate::resolution::callback_synthesizer::synthesize_callback_edges_with_progress;
 use crate::resolution::frameworks::index::{ResolverRef, get_all_framework_resolvers};

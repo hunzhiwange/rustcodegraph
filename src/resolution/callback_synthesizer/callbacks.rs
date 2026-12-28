@@ -240,8 +240,7 @@ pub(super) fn closure_collection_edges(
             {
                 continue;
             }
-            let line_at =
-                |idx: usize| node.start_line + super::common::prefix_line_count(&src, idx);
+            let line_at = |idx: usize| node.start_line + super::common::line_offset(&src, idx);
             for cap in DISPATCH_RE.captures_iter(&src) {
                 let field = cap[1].to_string();
                 dispatchers
@@ -312,7 +311,10 @@ pub(super) fn closure_collection_edges(
     edges
 }
 
-pub(super) fn event_emitter_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> {
+pub(super) fn event_emitter_edges(
+    ctx: &mut dyn ResolutionContext,
+    socket_sites: &super::socket_tier::SocketSites,
+) -> Vec<Edge> {
     // 只处理字面量事件名和可命名 handler；匿名闭包没有稳定节点，开放式字符串事件
     // 也容易误连。
     static ON_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
@@ -338,10 +340,32 @@ pub(super) fn event_emitter_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> 
             continue;
         }
         let nodes = ctx.get_nodes_in_file(&file);
-        let line_of = |idx: usize| super::common::prefix_line_count(&content, idx) + 1;
+        let line_of = |idx: usize| super::common::line_offset(&content, idx) + 1;
+        let sockets = socket_sites.get(&file);
+        // Parse at most once and only on a literal event match. A dot inside
+        // a string, comment or regular expression is not a member access.
+        let script = std::cell::OnceCell::new();
+        let is_local_call = |dot: usize| {
+            if sockets.is_some_and(|sites| sites.contains(&(dot + 1))) {
+                return false;
+            }
+            script
+                .get_or_init(|| {
+                    let language = crate::extraction::grammars::detect_language(&file, None);
+                    crate::resolution::import_resolver::parse_script(&content, language)
+                })
+                .as_ref()
+                .is_none_or(|tree| {
+                    tree.root_node()
+                        .descendant_for_byte_range(dot, dot + 1)
+                        .is_some_and(|n| matches!(n.kind(), "." | "?." | "optional_chain"))
+                })
+        };
         if has_emit {
             for cap in EMIT_RE.captures_iter(&content) {
-                if let Some(dispatcher) = enclosing_fn(&nodes, line_of(cap.get(0).unwrap().start()))
+                let dot = cap.get(0).unwrap().start();
+                if is_local_call(dot)
+                    && let Some(dispatcher) = enclosing_fn(&nodes, line_of(dot))
                 {
                     emits_by_event
                         .entry(cap[1].to_string())
@@ -352,6 +376,10 @@ pub(super) fn event_emitter_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> 
         }
         if has_on {
             for cap in ON_RE.captures_iter(&content) {
+                let dot = cap.get(0).unwrap().start();
+                if !is_local_call(dot) {
+                    continue;
+                }
                 let handler_name = cap.get(2).or_else(|| cap.get(3)).map(|m| m.as_str());
                 let Some(handler_name) = handler_name else {
                     continue;
@@ -364,10 +392,7 @@ pub(super) fn event_emitter_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> 
                     handlers_by_event
                         .entry(cap[1].to_string())
                         .or_default()
-                        .insert(
-                            handler.id,
-                            format!("{}:{}", file, line_of(cap.get(0).unwrap().start())),
-                        );
+                        .insert(handler.id, format!("{}:{}", file, line_of(dot)));
                 }
             }
         }

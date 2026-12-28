@@ -15,6 +15,7 @@ impl<'db> QueryBuilder<'db> {
           language = @language,
           size = @size,
           modified_at = @modifiedAt,
+          modified_sub_ms = NULL,
           indexed_at = @indexedAt,
           node_count = @nodeCount,
           errors = @errors
@@ -36,17 +37,54 @@ impl<'db> QueryBuilder<'db> {
         Ok(())
     }
 
+    /// Replace a file's own graph while preserving incoming links to stable IDs.
+    /// The file hash must never advance independently of the extracted rows.
+    pub(crate) fn replace_extraction(
+        &mut self,
+        file: &FileRecord,
+        result: &crate::types::ExtractionResult,
+    ) -> SqliteResult<()> {
+        let ids: Vec<_> = result.nodes.iter().map(|n| &n.id).collect();
+        self.with_savepoint(|q| {
+            for sql in [
+                "DELETE FROM edges WHERE source IN (SELECT id FROM nodes WHERE file_path=?)",
+                "DELETE FROM pending_incoming WHERE source IN (SELECT id FROM nodes WHERE file_path=?)",
+                "DELETE FROM unresolved_refs WHERE from_node_id IN (SELECT id FROM nodes WHERE file_path=?)",
+            ] {
+                q.db.prepare(sql)?.run(positional(vec![file.path.as_str()]))?;
+            }
+            q.db.prepare(
+                "DELETE FROM nodes WHERE file_path=? AND id NOT IN (SELECT value FROM json_each(?))",
+            )?.run(positional(vec![SqliteValue::from(file.path.clone()), json_text(&ids, "ids")?]))?;
+            q.clear_cache();
+            q.upsert_file(file)?;
+            for node in &result.nodes {
+                q.insert_node(node)?;
+            }
+            q.insert_edges_in_transaction(&result.edges)?;
+            for site in &result.unresolved_references {
+                let mut site = site.clone();
+                site.file_path.get_or_insert_with(|| file.path.clone());
+                site.language.get_or_insert(file.language);
+                q.insert_unresolved_ref(&site)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn delete_file(&mut self, file_path: &str) -> SqliteResult<()> {
         // nodes 表的删除会通过外键/触发器清理相关边；先删节点再删文件，
         // 可以让增量索引在重写同一路径时不留下旧符号。
-        self.delete_nodes_by_file(file_path)?;
-        let stmt = Self::prepare_cached(
-            self.db,
-            &mut self.stmts.delete_file,
-            "DELETE FROM files WHERE path = ?",
-        )?;
-        stmt.run(positional(vec![file_path]))?;
-        Ok(())
+        self.with_savepoint(|q| {
+            q.delete_nodes_by_file(file_path)?;
+            let stmt = Self::prepare_cached(
+                q.db,
+                &mut q.stmts.delete_file,
+                "DELETE FROM files WHERE path = ?",
+            )?;
+            stmt.run(positional(vec![file_path]))?;
+            Ok(())
+        })
     }
 
     pub fn get_file_by_path(&mut self, file_path: &str) -> SqliteResult<Option<FileRecord>> {

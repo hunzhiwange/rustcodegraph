@@ -14,6 +14,50 @@ impl WatchHandle for QueuedWatchHandle {
 }
 
 #[test]
+fn polling_catches_visibility_changes_without_native_events() {
+    let _guard = TestGuard::new();
+    let project = TempProject::new("codegraph-poll-ignore");
+    __set_supports_recursive_watch_for_tests(Some(true));
+    __set_fs_watch_for_tests(Some(Arc::new(|_| {
+        Ok(Box::new(QueuedWatchHandle {
+            events: Default::default(),
+        }))
+    })));
+    let (calls, sync_fn) = sync_mock(Vec::new(), Ok(ok(0, 0)));
+    let mut watcher = FileWatcher::new(
+        project.path(),
+        sync_fn,
+        FileWatchOptions {
+            debounce_ms: Some(100),
+            ..Default::default()
+        },
+    );
+    assert!(watcher.start());
+    for name in [".gitignore", ".gitmodules"] {
+        let path = project.path().join(name);
+        for contents in [Some("# first\n"), Some("# updated\n"), None] {
+            match contents {
+                Some(text) => fs::write(&path, text).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            wait_for(
+                || {
+                    watcher.tick();
+                    watcher
+                        .get_pending_files()
+                        .iter()
+                        .any(|file| file.path == ".")
+                },
+                2000,
+                20,
+            );
+            watcher.flush_now();
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+}
+
+#[test]
 fn should_ignore_files_not_matching_include_patterns() {
     let _guard = TestGuard::new();
     let project = TempProject::new("codegraph-watcher");

@@ -1,111 +1,114 @@
-//! JavaScript/TypeScript re-export extraction.
-//!
-//! barrel 文件只记录 re-export 关系，不直接产生命中节点；真正符号查找在
-//! `exports.rs` 中按需沿链解析。
-
-use std::sync::LazyLock;
-
-use regex::Regex;
-
+//! JS/TS export bindings. Only top-level export statements define module
+//! exports. Comments, template literals and nested code are not declarations.
 use crate::resolution::types::ReExport;
 use crate::types::Language;
 
-fn strip_js_comments(content: &str) -> String {
-    // 注释里经常出现 `export ... from` 示例；剥注释时保留字符串内容，
-    // 避免破坏真实导出语句里的路径字面量。
-    let mut out = String::new();
-    let mut chars = content.chars().peekable();
-    let mut string_quote: Option<char> = None;
-    while let Some(ch) = chars.next() {
-        if let Some(quote) = string_quote {
-            out.push(ch);
-            if ch == '\\' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            } else if ch == quote {
-                string_quote = None;
-            }
-            continue;
-        }
-        if matches!(ch, '"' | '\'' | '`') {
-            string_quote = Some(ch);
-            out.push(ch);
-            continue;
-        }
-        if ch == '/' && chars.peek().copied() == Some('/') {
-            for next in chars.by_ref() {
-                if next == '\n' {
-                    out.push('\n');
-                    break;
-                }
-            }
-            continue;
-        }
-        if ch == '/' && chars.peek().copied() == Some('*') {
-            chars.next();
-            let mut prev = '\0';
-            for next in chars.by_ref() {
-                if prev == '*' && next == '/' {
-                    break;
-                }
-                prev = next;
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
+/// Public re-export API only includes bindings forwarded from other modules.
+pub fn extract_re_exports(content: &str, language: Language) -> Vec<ReExport> {
+    module_exports(content, language)
+        .into_iter()
+        .filter(|entry| !matches!(entry, ReExport::Named {source, ..} if source.is_empty()))
+        .collect()
 }
 
-pub fn extract_re_exports(content: &str, language: Language) -> Vec<ReExport> {
-    // 只覆盖 JS-family 语法；其他语言的 re-export/import all 由各自 resolver
-    // 处理，避免混用规则。
-    if !matches!(
-        language,
-        Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx
-    ) {
+/// The resolver also needs local aliases and the exact default binding. An
+/// empty source denotes a local binding and is never resolved as a file.
+pub(crate) fn module_exports(content: &str, language: Language) -> Vec<ReExport> {
+    if !content.contains("export") {
         return Vec::new();
     }
-    static WILDCARD_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"export\s*\*(?:\s+as\s+\w+)?\s*from\s*['"]([^'"]+)['"]"#).unwrap()
-    });
-    static NAMED_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"export\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]"#).unwrap());
-    let cleaned = strip_js_comments(content);
-    let mut out = Vec::new();
-    for cap in WILDCARD_RE.captures_iter(&cleaned) {
-        if let Some(source) = cap.get(1) {
-            out.push(ReExport::Wildcard {
-                source: source.as_str().to_string(),
-            });
-        }
-    }
-    for cap in NAMED_RE.captures_iter(&cleaned) {
-        let inner = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        let source = cap.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
-        for item in inner
-            .split(',')
-            .map(str::trim)
-            .filter(|item| !item.is_empty())
+    super::mappings::parse_script(content, language)
+        .map(|tree| script_exports(&tree, content))
+        .unwrap_or_default()
+}
+
+pub(crate) fn script_exports(tree: &tree_sitter::Tree, content: &str) -> Vec<ReExport> {
+    let text = |node: tree_sitter::Node<'_>| {
+        content
+            .get(node.byte_range())
+            .unwrap_or_default()
+            .trim_matches(['\'', '"'])
+            .to_string()
+    };
+    let mut entries = Vec::new();
+    let mut cursor = tree.walk();
+    for stmt in tree
+        .root_node()
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() == "export_statement")
+    {
+        let source = stmt
+            .child_by_field_name("source")
+            .map(text)
+            .unwrap_or_default();
+        if let Some(decl) = stmt.child_by_field_name("declaration")
+            && !stmt
+                .children(&mut stmt.walk())
+                .any(|n| n.kind() == "default")
         {
-            if let Some((orig, alias)) = item.split_once(" as ") {
-                out.push(ReExport::Named {
-                    exported_name: alias.trim().to_string(),
-                    original_name: orig.trim().to_string(),
-                    source: source.clone(),
-                });
-            } else if item
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            // A value may be both named and default. In "export const a, b"
+            // the names belong to individual declarators, not their parent.
+            let mut cursor = decl.walk();
+            let variables = decl
+                .named_children(&mut cursor)
+                .filter(|n| n.kind() == "variable_declarator")
+                .filter_map(|n| n.child_by_field_name("name"))
+                .filter(|n| n.kind() == "identifier");
+            for name in decl
+                .child_by_field_name("name")
+                .into_iter()
+                .chain(variables)
+                .map(text)
             {
-                out.push(ReExport::Named {
-                    exported_name: item.to_string(),
-                    original_name: item.to_string(),
-                    source: source.clone(),
+                entries.push(ReExport::Named {
+                    exported_name: name.clone(),
+                    original_name: name,
+                    source: String::new(),
                 });
             }
         }
+        let mut children = stmt.walk();
+        for part in stmt.children(&mut children) {
+            match part.kind() {
+                "*" if !source.is_empty() => entries.push(ReExport::Wildcard {
+                    source: source.clone(),
+                }),
+                "default" => {
+                    let binding = stmt
+                        .child_by_field_name("declaration")
+                        .and_then(|decl| decl.child_by_field_name("name"))
+                        .or_else(|| {
+                            stmt.child_by_field_name("value")
+                                .filter(|v| v.kind() == "identifier")
+                        });
+                    if let Some(name) = binding {
+                        entries.push(ReExport::Named {
+                            exported_name: "default".into(),
+                            original_name: text(name),
+                            source: String::new(),
+                        });
+                    }
+                }
+                "export_clause" => {
+                    let mut specs = part.walk();
+                    for spec in part
+                        .named_children(&mut specs)
+                        .filter(|s| s.kind() == "export_specifier")
+                    {
+                        let Some(name) = spec.child_by_field_name("name") else {
+                            continue;
+                        };
+                        let alias = spec.child_by_field_name("alias").unwrap_or(name);
+                        entries.push(ReExport::Named {
+                            exported_name: text(alias),
+                            original_name: text(name),
+                            source: source.clone(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
     }
-    out
+    entries
 }

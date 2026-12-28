@@ -9,7 +9,7 @@
 //! 字符串序列化形状要和既有 TypeScript/SQLite 数据保持兼容，新增枚举值时
 //! 需要同步考虑查询、迁移、MCP 输出和测试夹具。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -306,6 +306,14 @@ pub struct Edge {
     pub column: Option<ColumnNumber>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provenance: Option<EdgeProvenance>,
+}
+
+impl Edge {
+    // Both the in-memory and SQLite deduplication keys include serialized
+    // metadata. HashMap iteration order varies even between equivalent edges.
+    pub(crate) fn ordered_metadata(&self) -> Option<BTreeMap<&String, &Value>> {
+        self.metadata.as_ref().map(|fields| fields.iter().collect())
+    }
 }
 
 /// 每个文件的索引状态快照，DB 用它判断增量同步和错误展示。

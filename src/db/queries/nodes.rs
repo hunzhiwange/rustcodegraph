@@ -3,14 +3,15 @@ use super::*;
 // 节点查询是索引写入和图遍历读取的共同入口；这里维护必填字段兜底、
 // 节点缓存失效和批量 id 查询分块，避免这些细节泄漏到上层。
 impl<'db> QueryBuilder<'db> {
-    /// Insert a new node.
+    /// Refresh an existing row in place. REPLACE deletes it first, cascading
+    /// into edges and queued references and potentially orphaning FTS terms.
     pub fn insert_node(&mut self, node: &Node) -> SqliteResult<()> {
         self.remove_cached_node(&node.id);
         let stmt = Self::prepare_cached(
             self.db,
             &mut self.stmts.insert_node,
             r#"
-        INSERT OR REPLACE INTO nodes (
+        INSERT INTO nodes (
           id, kind, name, qualified_name, file_path, language,
           start_line, end_line, start_column, end_column,
           docstring, signature, visibility,
@@ -22,7 +23,16 @@ impl<'db> QueryBuilder<'db> {
           @docstring, @signature, @visibility,
           @isExported, @isAsync, @isStatic, @isAbstract,
           @decorators, @typeParameters, @returnType, @updatedAt
-        )
+        ) ON CONFLICT(id) DO UPDATE SET
+          kind = excluded.kind, name = excluded.name, qualified_name = excluded.qualified_name,
+          file_path = excluded.file_path, language = excluded.language,
+          start_line = excluded.start_line, end_line = excluded.end_line,
+          start_column = excluded.start_column, end_column = excluded.end_column,
+          docstring = excluded.docstring, signature = excluded.signature, visibility = excluded.visibility,
+          is_exported = excluded.is_exported, is_async = excluded.is_async,
+          is_static = excluded.is_static, is_abstract = excluded.is_abstract,
+          decorators = excluded.decorators, type_parameters = excluded.type_parameters,
+          return_type = excluded.return_type, updated_at = excluded.updated_at
       "#,
         )?;
 
@@ -107,10 +117,7 @@ impl<'db> QueryBuilder<'db> {
 
     /// Insert multiple nodes in a transaction.
     pub fn insert_nodes(&mut self, nodes: &[Node]) -> SqliteResult<()> {
-        for node in nodes {
-            self.insert_node(node)?;
-        }
-        Ok(())
+        self.with_savepoint(|q| nodes.iter().try_for_each(|node| q.insert_node(node)))
     }
 
     /// Update an existing node.

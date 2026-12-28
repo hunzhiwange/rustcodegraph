@@ -276,6 +276,19 @@ impl<'db> ReferenceResolver<'db> {
         if self.js_local_binding_blocks(reference) {
             return None;
         }
+        // Lexical imports take precedence even over built-in names. A missing
+        // export cannot be repaired by picking an unrelated global definition.
+        if matches!(
+            reference.language,
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+        ) && (matches!(
+            reference.reference_kind,
+            ReferenceKind::Imports | ReferenceKind::Exports
+        ) || self.matches_any_import(reference))
+        {
+            let imported = resolve_via_import(reference, self);
+            return self.gate_language(imported, reference);
+        }
         if self.is_built_in_or_external(reference) {
             return None;
         }

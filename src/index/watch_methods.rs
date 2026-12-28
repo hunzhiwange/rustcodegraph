@@ -7,8 +7,11 @@ use super::*;
 
 impl CodeGraph {
     pub fn watch(&mut self, options: WatchOptions) -> bool {
-        if self.watching {
+        if self.is_watching() {
             return true;
+        }
+        if self.watch_registered {
+            self.unwatch();
         }
 
         let debounce_ms = options.debounce_ms.unwrap_or(2000);
@@ -88,6 +91,7 @@ impl CodeGraph {
         }
         self.watch_registered = false;
         self.watching = false;
+        self.watcher_degraded_reason = None;
     }
 
     pub fn is_watching(&self) -> bool {
@@ -187,6 +191,9 @@ impl CodeGraph {
                         watcher.get_degraded_reason().map(str::to_owned),
                         watcher.get_pending_files(),
                     );
+                    if !watcher.is_active() {
+                        break;
+                    }
                 }
             }
         });

@@ -92,8 +92,28 @@ impl TreeSitterExtractor {
     }
 
     pub(super) fn emit_re_export_refs(&mut self, node: &SyntaxNode, from_node_id: &str) {
-        // `export { Foo } from "./x"` 对当前文件同样是依赖入口；用 Imports 引用
-        // 表示可让 import resolver 复用同一套路径解析逻辑。
+        let Some(module) = get_child_by_field(node, "source") else {
+            return;
+        };
+        let source = get_node_text(module, &self.source)
+            .trim_matches(['\'', '"'])
+            .to_owned();
+        if source.is_empty() {
+            return;
+        }
+        // Preserve the module dependency even for export * or an absent file.
+        if let Some(export) =
+            self.create_node(NodeKind::Export, &source, node, NodeExtra::default())
+        {
+            self.nodes.push(export);
+        }
+        self.unresolved_references.push(unresolved_reference(
+            from_node_id.to_owned(),
+            source.clone(),
+            ReferenceKind::Exports,
+            module.start_position.row + 1,
+            module.start_position.column,
+        ));
         let Some(clause) = node
             .named_children
             .iter()
@@ -113,13 +133,17 @@ impl TreeSitterExtractor {
             if name.is_empty() || name == "default" {
                 continue;
             }
-            self.unresolved_references.push(unresolved_reference(
+            let mut binding = unresolved_reference(
                 from_node_id.to_owned(),
                 name,
                 ReferenceKind::Imports,
                 name_node.start_position.row + 1,
                 name_node.start_position.column,
-            ));
+            );
+            // A forwarded binding is scoped to its own source, not to an
+            // unrelated declaration with the same name in another module.
+            binding.candidates = Some(vec![source.clone()]);
+            self.unresolved_references.push(binding);
         }
     }
 

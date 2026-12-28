@@ -6,6 +6,7 @@ pub(super) fn resolve_facade_edges_rich(
     nodes: &[Node],
     pending_edges: Vec<RichFacadePendingEdge>,
     existing_edges: &[Edge],
+    sources: &[(String, String)],
     progress: &mut IndexProgressCallback<'_>,
 ) -> Vec<Edge> {
     let mut by_name: HashMap<&str, Vec<&Node>> = HashMap::new();
@@ -13,6 +14,7 @@ pub(super) fn resolve_facade_edges_rich(
     // Keep each bucket in source order so equal-score tie breaking is unchanged.
     let mut by_qualified: HashMap<&str, Vec<&Node>> = HashMap::new();
     let mut by_relaxed: HashMap<String, Vec<&Node>> = HashMap::new();
+    let mut rust_files = HashSet::new();
     for node in with_progress(
         nodes.iter(),
         progress,
@@ -22,6 +24,9 @@ pub(super) fn resolve_facade_edges_rich(
     ) {
         by_name.entry(&node.name).or_default().push(node);
         by_id.insert(&node.id, node);
+        if node.language == Language::Rust && node.kind == NodeKind::File {
+            rust_files.insert(node.file_path.as_str());
+        }
         by_relaxed
             .entry(facade_relaxed_config_key(&node.qualified_name))
             .or_default()
@@ -30,6 +35,25 @@ pub(super) fn resolve_facade_edges_rich(
             .entry(&node.qualified_name)
             .or_default()
             .push(node);
+    }
+    // Use the same source snapshot as tree-sitter. Offsets are byte-based,
+    // including for multiline receivers and lines containing Unicode.
+    let mut rust_sources = HashMap::new();
+    if !rust_files.is_empty() {
+        for (path, source) in with_progress(
+            sources.iter(),
+            progress,
+            "Resolving references",
+            "Locating Rust calls",
+            64,
+        ) {
+            if rust_files.contains(path.as_str()) {
+                let starts = std::iter::once(0)
+                    .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+                    .collect::<Vec<_>>();
+                rust_sources.insert(path.as_str(), (source.as_str(), starts));
+            }
+        }
     }
     // 函数引用解析会用到类型层级，先合并已有边和本轮 pending 里的继承信息。
     report_step(progress, "Resolving references", "Type hierarchy", 0, 0);
@@ -65,6 +89,7 @@ pub(super) fn resolve_facade_edges_rich(
             &by_name,
             &by_qualified,
             &by_relaxed,
+            rust_sources.get(source.file_path.as_str()),
         ) else {
             continue;
         };
@@ -85,6 +110,42 @@ pub(super) fn resolve_facade_edges_rich(
     edges
 }
 
+fn rust_method_has_arguments(
+    pending: &RichFacadePendingEdge,
+    source: &str,
+    starts: &[usize],
+) -> bool {
+    let Some(line) = pending.line.and_then(|line| line.checked_sub(1)) else {
+        return false;
+    };
+    let Some(&start) = starts.get(line as usize) else {
+        return false;
+    };
+    // Only reject a match when the exact callee is followed by an explicit
+    // argument. Comments or incomplete syntax are insufficient evidence.
+    source
+        .get(start.saturating_add(pending.column.unwrap_or(0) as usize)..)
+        .and_then(|tail| tail.strip_prefix(&pending.target_name))
+        .and_then(|tail| tail.trim_start().strip_prefix('('))
+        .map(str::trim_start)
+        .is_some_and(|args| !args.is_empty() && !args.starts_with([')', '/', '#']))
+}
+
+fn rust_receiver_only(target: &Node) -> bool {
+    target.language == Language::Rust
+        && target
+            .signature
+            .as_deref()
+            .and_then(|s| s.strip_prefix('('))
+            .and_then(|s| s.split_once(')'))
+            .is_some_and(|(params, _)| {
+                matches!(
+                    params.trim().trim_end_matches(',').trim(),
+                    "self" | "mut self" | "&self" | "&mut self"
+                )
+            })
+}
+
 pub(super) fn resolve_facade_pending_target<'a>(
     pending: &RichFacadePendingEdge,
     source: &Node,
@@ -92,7 +153,19 @@ pub(super) fn resolve_facade_pending_target<'a>(
     by_name: &HashMap<&str, Vec<&'a Node>>,
     by_qualified: &HashMap<&str, Vec<&'a Node>>,
     by_relaxed: &HashMap<String, Vec<&'a Node>>,
+    rust_source: Option<&(&str, Vec<usize>)>,
 ) -> Option<&'a Node> {
+    // Bare script calls still count toward symbol matching progress. Their
+    // target must be chosen after checking lexical scope in the resolver.
+    if pending.kind == EdgeKind::Calls
+        && matches!(
+            source.language,
+            Language::JavaScript | Language::Jsx | Language::TypeScript | Language::Tsx
+        )
+        && !pending.target_name.contains('.')
+    {
+        return None;
+    }
     // These languages require strict module/program/namespace boundaries. The
     // authoritative resolver handles these after persistence; global scoring
     // here would leave incorrect edges even when that resolver rejects them.
@@ -191,6 +264,12 @@ pub(super) fn resolve_facade_pending_target<'a>(
 
     let (class_name, member_name) = facade_split_qualified_member(&normalized);
     let member_name = member_name?;
+    // The last-resort member-name match has no receiver type. Never bind
+    // e.g. an iterator's fold(seed, op) to an unrelated fold(&self).
+    let has_rust_args = pending.kind == EdgeKind::Calls
+        && normalized.contains('.')
+        && rust_source
+            .is_some_and(|(text, starts)| rust_method_has_arguments(pending, text, starts));
     facade_pick_pending_target(
         pending,
         source,
@@ -198,6 +277,7 @@ pub(super) fn resolve_facade_pending_target<'a>(
             .get(member_name)
             .into_iter()
             .flat_map(|candidates| candidates.iter().copied())
+            .filter(|node| !(has_rust_args && rust_receiver_only(node)))
             .filter(|node| {
                 facade_edge_target_matches_kind(node, pending)
                     && class_name.as_ref().is_none_or(|class_name| {

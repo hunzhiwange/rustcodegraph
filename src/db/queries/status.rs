@@ -110,11 +110,11 @@ impl<'db> QueryBuilder<'db> {
         self.clear_cache();
         // 清库保留 schema_versions/project_metadata，避免一次重新索引把库
         // 伪装成未迁移状态。
-        self.db.transaction(&mut |tx| {
-            tx.exec("DELETE FROM unresolved_refs")?;
-            tx.exec("DELETE FROM edges")?;
-            tx.exec("DELETE FROM nodes")?;
-            tx.exec("DELETE FROM files")
+        self.with_savepoint(|q| {
+            q.db.exec("DELETE FROM unresolved_refs")?;
+            q.db.exec("DELETE FROM edges")?;
+            q.db.exec("DELETE FROM nodes")?;
+            q.db.exec("DELETE FROM files")
         })
     }
 }

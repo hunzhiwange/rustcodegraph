@@ -12,9 +12,7 @@ use crate::types::{EdgeKind, Language, Node, NodeKind};
 use super::helpers::{js_family_extension, supertype_bearing};
 use super::{ImportMapping, ReExport, ReferenceResolver, ResolutionContext};
 use crate::resolution::go_module::{GoModule, load_go_module};
-use crate::resolution::import_resolver::{
-    extract_import_mappings, extract_re_exports, load_cpp_include_dirs,
-};
+use crate::resolution::import_resolver::{extract_import_mappings, load_cpp_include_dirs};
 use crate::resolution::path_aliases::{AliasMap, load_project_aliases};
 use crate::resolution::workspace_packages::{WorkspacePackages, load_workspace_packages};
 
@@ -166,6 +164,13 @@ impl<'db> ResolutionContext for ReferenceResolver<'db> {
         if let Some(cached) = self.import_mapping_cache.get(&key) {
             return cached;
         }
+        if matches!(
+            language,
+            Language::JavaScript | Language::Jsx | Language::TypeScript | Language::Tsx
+        ) {
+            self.analyze_script(file_path, language);
+            return self.import_mapping_cache.get(&key).unwrap_or_default();
+        }
         let mappings: std::sync::Arc<[ImportMapping]> = self
             .read_file(file_path)
             .map(|content| extract_import_mappings(file_path, &content, language))
@@ -206,23 +211,13 @@ impl<'db> ResolutionContext for ReferenceResolver<'db> {
         if let Some(cached) = self.re_export_cache.get(&key) {
             return cached;
         }
-        let Some(content) = self.read_file(file_path) else {
-            self.re_export_cache.set(key, Vec::new());
-            return Vec::new();
+        let language = if js_family_extension(file_path) {
+            crate::extraction::grammars::detect_language(file_path, None)
+        } else {
+            language
         };
-        let is_js_family = js_family_extension(file_path);
-        // `.d.ts`/`.mts`/`.cjs` 等 JS 家族文件共用 TS re-export 语法解析；
-        // 这里按扩展名覆盖语言，避免 Unknown 或 Jsx 让 barrel 解析漏掉。
-        let re_exports = extract_re_exports(
-            &content,
-            if is_js_family {
-                Language::TypeScript
-            } else {
-                language
-            },
-        );
-        self.re_export_cache.set(key, re_exports.clone());
-        re_exports
+        self.analyze_script(file_path, language);
+        self.re_export_cache.get(&key).unwrap_or_default()
     }
 
     fn list_directories(&mut self, relative_path: &str) -> Vec<String> {

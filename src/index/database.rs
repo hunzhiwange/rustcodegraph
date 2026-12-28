@@ -30,25 +30,9 @@ pub(super) fn configure_facade_sqlite(conn: &Connection) -> Result<(), String> {
 
 pub(super) fn initialize_facade_database(project_root: &Path) -> Result<(), String> {
     let db_path = facade_database_path(project_root);
-    if let Some(parent) = db_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
-    }
-    if db_path.exists() {
-        return Ok(());
-    }
-
-    let conn = Connection::open(&db_path)
-        .map_err(|err| format!("failed to open {}: {err}", db_path.display()))?;
-    configure_facade_sqlite(&conn)?;
-    conn.execute_batch(include_str!("../db/schema.sql"))
-        .map_err(|err| {
-            format!(
-                "failed to initialize schema in {}: {err}",
-                db_path.display()
-            )
-        })?;
-    Ok(())
+    DatabaseConnection::initialize(&db_path)
+        .and_then(|mut db| db.close())
+        .map_err(|err| format!("failed to initialize {}: {err}", db_path.display()))
 }
 
 pub(super) fn open_facade_database(project_root: &Path) -> Result<Connection, String> {
@@ -332,12 +316,11 @@ pub(super) fn system_time_ms(time: SystemTime) -> TimestampMs {
         .unwrap_or(0)
 }
 
-pub(super) fn existing_source_files(project_root: &Path) -> Vec<String> {
-    scan_directory(project_root, None)
+pub(super) fn existing_source_files(project_root: &Path) -> Result<Vec<String>, String> {
+    Ok(try_scan_directory(project_root, &mut None)?
         .into_iter()
         .map(|path| normalize_project_path(&path))
-        .filter(|path| project_root.join(path).is_file())
-        .collect()
+        .collect())
 }
 
 pub(super) fn normalize_project_path(path: &str) -> String {

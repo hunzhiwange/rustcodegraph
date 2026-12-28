@@ -3,11 +3,12 @@
 //! 这一层只处理 resolver 的副作用：边类型修正、metadata 标注、批量删除已处理
 //! unresolved references，以及延迟链式调用的第二阶段解析。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::json;
 
 use crate::db::queries::ResolvedReferenceKey;
+use crate::db::sqlite_adapter::SqliteResult;
 use crate::types::{Edge, EdgeKind, NodeKind, ReferenceKind, UnresolvedReference};
 
 use super::helpers::{
@@ -89,9 +90,6 @@ impl<'db> ReferenceResolver<'db> {
     ) -> ResolutionResult {
         let result = self.resolve_all(unresolved_refs, on_progress);
         let edges = self.create_edges(&result.resolved);
-        if !edges.is_empty() {
-            let _ = self.queries.insert_edges(&edges);
-        }
         if !result.resolved.is_empty() {
             let keys = result
                 .resolved
@@ -103,22 +101,31 @@ impl<'db> ReferenceResolver<'db> {
                         .to_string(),
                 })
                 .collect::<Vec<_>>();
-            let _ = self.queries.delete_specific_resolved_references(&keys);
+            if let Err(err) = self.queries.persist_resolved_sites(&edges, &keys) {
+                crate::errors::log_error(&format!("Reference persistence failed: {err}"), None);
+            }
         }
         result
     }
 
     pub fn resolve_chained_calls_via_conformance(&mut self) -> usize {
         self.resolve_chained_calls_via_conformance_with_progress(|_, _| {})
+            .unwrap_or_else(|err| {
+                crate::errors::log_error(
+                    &format!("Deferred reference resolution failed: {err}"),
+                    None,
+                );
+                0
+            })
     }
 
     pub(crate) fn resolve_chained_calls_via_conformance_with_progress(
         &mut self,
         mut report: impl FnMut(usize, usize),
-    ) -> usize {
+    ) -> SqliteResult<usize> {
         let deferred = std::mem::take(&mut self.deferred_chain_refs);
         if deferred.is_empty() {
-            return 0;
+            return Ok(0);
         }
         self.clear_caches();
         let mut resolved = Vec::new();
@@ -139,37 +146,42 @@ impl<'db> ReferenceResolver<'db> {
             }
         }
         report(total, total);
-        if resolved.is_empty() {
-            return 0;
-        }
         let edges = self.create_edges(&resolved);
+        let ids = std::mem::take(&mut self.deferred_chain_ids);
+        self.queries.persist_resolution_batch(&edges, &ids)?;
         if !edges.is_empty() {
-            let _ = self.queries.insert_edges(&edges);
             self.clear_caches();
         }
-        edges.len()
+        Ok(edges.len())
     }
 
     pub fn resolve_and_persist_batched(
         &mut self,
-        mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
+        on_progress: Option<&mut dyn FnMut(usize, usize)>,
         batch_size: usize,
     ) -> ResolutionResult {
+        let mut result = ResolutionResult::default();
+        if let Err(err) = self.resolve_batches(on_progress, batch_size, &mut result.stats) {
+            crate::errors::log_error(&format!("Reference resolution failed: {err}"), None);
+        }
+        result
+    }
+
+    pub(crate) fn resolve_batches(
+        &mut self,
+        mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
+        batch_size: usize,
+        aggregate_stats: &mut ResolutionStats,
+    ) -> SqliteResult<()> {
         let mut snapshot_version = None;
-        let total = self
-            .queries
-            .get_unresolved_references_count()
-            .unwrap_or_default()
-            .max(0) as usize;
+        let total = self.queries.get_unresolved_references_count()?.max(0) as usize;
         let mut processed = 0usize;
-        let mut aggregate_stats = ResolutionStats::default();
         let mut after_id = 0;
 
         loop {
             let batch = self
                 .queries
-                .get_unresolved_references_batch_after(after_id, batch_size as i64)
-                .unwrap_or_default();
+                .get_unresolved_references_batch_after(after_id, batch_size as i64)?;
             if batch.is_empty() {
                 break;
             }
@@ -179,32 +191,53 @@ impl<'db> ReferenceResolver<'db> {
                 break;
             }
             after_id = next_id;
-            let batch = batch
-                .into_iter()
-                .map(|(_, reference)| reference)
-                .collect::<Vec<_>>();
+            let (ids, batch): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+            let chain_start = self.deferred_chain_refs.len();
+            let member_start = self.deferred_this_member_refs.len();
             let workers = std::thread::available_parallelism().map_or(1, usize::from);
             let result = self.resolve_parallel_batch(&batch, workers, &mut snapshot_version);
             let edges = self.create_edges(&result.resolved);
-            let keys = result
-                .resolved
+            // Keyset pagination advances past deferred rows without deleting
+            // them. A crash between passes must not lose their only copy.
+            let deferred = self.deferred_chain_refs[chain_start..]
                 .iter()
-                .map(|r| &r.original)
-                .chain(&result.unresolved)
-                .map(|r| ResolvedReferenceKey {
-                    from_node_id: r.from_node_id.clone(),
-                    reference_name: r.reference_name.clone(),
-                    reference_kind: reference_kind_name(r.reference_kind).to_string(),
+                .chain(&self.deferred_this_member_refs[member_start..])
+                .map(|r| {
+                    (
+                        r.from_node_id.as_str(),
+                        r.reference_name.as_str(),
+                        r.reference_kind,
+                        r.line,
+                        r.column,
+                    )
                 })
-                .collect::<Vec<_>>();
-            if self
-                .queries
-                .persist_resolution_batch(&edges, &keys)
-                .is_err()
-            {
-                // The transaction left these entries queued for the next sync.
-                break;
-            }
+                .collect::<HashSet<_>>();
+            let ids = if deferred.is_empty() {
+                ids
+            } else {
+                ids.into_iter()
+                    .zip(&batch)
+                    .filter_map(|(id, r)| {
+                        let site = (
+                            r.from_node_id.as_str(),
+                            r.reference_name.as_str(),
+                            r.reference_kind,
+                            r.line,
+                            r.column,
+                        );
+                        if !deferred.contains(&site) {
+                            return Some(id);
+                        }
+                        if r.reference_kind == ReferenceKind::FunctionRef {
+                            self.deferred_this_member_ids.push(id);
+                        } else {
+                            self.deferred_chain_ids.push(id);
+                        }
+                        None
+                    })
+                    .collect()
+            };
+            self.queries.persist_resolution_batch(&edges, &ids)?;
 
             aggregate_stats.total += result.stats.total;
             aggregate_stats.resolved += result.stats.resolved;
@@ -223,10 +256,6 @@ impl<'db> ReferenceResolver<'db> {
             .by_method
             .insert("callback-synthesis".to_string(), 0);
 
-        ResolutionResult {
-            resolved: Vec::new(),
-            unresolved: Vec::new(),
-            stats: aggregate_stats,
-        }
+        Ok(())
     }
 }

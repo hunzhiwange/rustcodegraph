@@ -14,23 +14,39 @@ use crate::directory::is_code_graph_data_dir;
 use crate::errors::{log_debug, log_warn};
 use crate::extraction::grammars::is_source_file;
 
-use super::backend::{WatchStartError, create_watch_handle, max_dir_watches};
+use super::backend::{WatchErrorHandler, WatchStartError, create_watch_handle, max_dir_watches};
 use super::state::FileWatcher;
 use super::types::{EXHAUSTION_REASON, FileSnapshot, PendingInfo};
 use super::util::{context, now_ms, path_string, relative_posix};
 
+fn affects_visibility(path: &str) -> bool {
+    matches!(path.rsplit('/').next(), Some(".gitignore" | ".gitmodules"))
+}
+
+fn affects_module_config(path: &str) -> bool {
+    matches!(
+        path,
+        "tsconfig.json" | "jsconfig.json" | "pnpm-workspace.yaml" | "package.json"
+    ) || path.ends_with("/package.json")
+}
+
 impl FileWatcher {
+    // Native callbacks can run on backend threads. Queue failures just like
+    // path events so only the owning thread changes state and closes handles.
+    fn error_handler(&self, dir: Option<PathBuf>) -> WatchErrorHandler {
+        let queue = std::sync::Arc::downgrade(&self.watch_errors);
+        Box::new(move |error| {
+            if let Some(queue) = queue.upgrade()
+                && let Ok(mut pending) = queue.lock()
+            {
+                pending.push((error, dir.clone()));
+            }
+        })
+    }
+
     pub(super) fn start_recursive(&mut self) -> Result<(), WatchStartError> {
         let mut handle = create_watch_handle(&self.project_root, true)?;
-        let watcher_ptr = self as *mut Self as usize;
-        handle.set_error_handler(Box::new(move |err| {
-            // 错误回调从底层 handle 反向通知状态机；handle 生命周期由 FileWatcher
-            // 持有，stop/drop 会先关闭它，再释放 watcher 状态。
-            let watcher = unsafe { (watcher_ptr as *mut FileWatcher).as_mut() };
-            if let Some(watcher) = watcher {
-                watcher.handle_runtime_watch_error(err, None);
-            }
-        }));
+        handle.set_error_handler(self.error_handler(None));
         self.recursive_watcher = Some(handle);
         Ok(())
     }
@@ -66,15 +82,7 @@ impl FileWatcher {
 
         match create_watch_handle(dir, false) {
             Ok(mut handle) => {
-                let watcher_ptr = self as *mut Self as usize;
-                let watched_dir = dir.to_path_buf();
-                handle.set_error_handler(Box::new(move |err| {
-                    // 逐目录模式需要携带出错目录，运行时才能只摘掉失败分支。
-                    let watcher = unsafe { (watcher_ptr as *mut FileWatcher).as_mut() };
-                    if let Some(watcher) = watcher {
-                        watcher.handle_runtime_watch_error(err, Some(watched_dir.clone()));
-                    }
-                }));
+                handle.set_error_handler(self.error_handler(Some(dir.to_owned())));
                 self.dir_watchers.insert(dir.to_path_buf(), handle);
             }
             Err(WatchStartError::ResourceExhaustion(message)) => {
@@ -156,6 +164,17 @@ impl FileWatcher {
     }
 
     pub(super) fn drain_watch_events(&mut self) {
+        let errors = self
+            .watch_errors
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default();
+        for (err, dir) in errors {
+            self.handle_runtime_watch_error(err, dir);
+            if self.stopped {
+                return;
+            }
+        }
         // 先 drain 再处理，避免持有底层队列锁时递归挂载新目录或调度同步。
         let recursive_events = self
             .recursive_watcher
@@ -194,17 +213,40 @@ impl FileWatcher {
 
         let previous = std::mem::take(&mut self.poll_snapshot);
         let current = self.collect_source_snapshot();
+        let mut visibility_changed = false;
         for (rel, snapshot) in &current {
             if previous.get(rel) != Some(snapshot) {
-                self.handle_change(rel);
+                if affects_visibility(rel) {
+                    visibility_changed = true;
+                } else {
+                    self.handle_change(rel);
+                }
             }
         }
         for rel in previous.keys() {
             if !current.contains_key(rel) {
-                self.handle_deleted_or_unknown_path(rel);
+                if affects_visibility(rel) {
+                    visibility_changed = true;
+                } else if affects_module_config(rel) {
+                    self.queue_pending_path(".");
+                } else {
+                    self.handle_deleted_or_unknown_path(rel);
+                }
             }
         }
         self.poll_snapshot = current;
+        if visibility_changed {
+            self.refresh_visibility();
+        }
+    }
+
+    fn refresh_visibility(&mut self) {
+        // Visibility can change for files that received no event of their own.
+        self.ignore_matcher = Some(crate::extraction::index::build_scope_ignore(
+            &self.project_root,
+            None,
+        ));
+        self.queue_pending_path(".");
     }
 
     pub(super) fn collect_source_snapshot(&self) -> BTreeMap<String, FileSnapshot> {
@@ -251,7 +293,9 @@ impl FileWatcher {
                     .ignore_matcher
                     .as_ref()
                     .is_some_and(|matcher| matcher.ignores(&rel))
-                || !is_source_file(&rel)
+                || (!is_source_file(&rel)
+                    && !affects_visibility(&rel)
+                    && !affects_module_config(&rel))
             {
                 continue;
             }
@@ -319,12 +363,7 @@ impl FileWatcher {
             self.project_root.join(path)
         };
         let rel = relative_posix(&self.project_root, &full);
-        if !self.is_always_ignored(&rel)
-            && matches!(
-                full.file_name().and_then(|s| s.to_str()),
-                Some(".gitignore" | ".gitmodules")
-            )
-        {
+        if !self.is_always_ignored(&rel) && affects_visibility(&rel) {
             if self
                 .ignore_matcher
                 .as_ref()
@@ -332,12 +371,7 @@ impl FileWatcher {
             {
                 return;
             }
-            // Visibility can change for files that received no event of their own.
-            self.ignore_matcher = Some(crate::extraction::index::build_scope_ignore(
-                &self.project_root,
-                None,
-            ));
-            self.queue_pending_path(".");
+            self.refresh_visibility();
             return;
         }
         match fs::metadata(&full) {
@@ -345,7 +379,9 @@ impl FileWatcher {
                 self.handle_directory_event(&full);
             }
             Ok(_) => self.handle_change(&rel),
-            Err(_) if is_source_file(&rel) => self.handle_change(&rel),
+            Err(_) if is_source_file(&rel) || affects_module_config(&rel) => {
+                self.handle_change(&rel)
+            }
             Err(_) => {
                 self.unwatch_deleted_subtree(&full);
                 self.handle_deleted_or_unknown_path(&rel);
@@ -367,6 +403,10 @@ impl FileWatcher {
             .as_ref()
             .is_some_and(|matcher| matcher.ignores(rel))
         {
+            return;
+        }
+        if affects_module_config(rel) {
+            self.queue_pending_path(".");
             return;
         }
         if !is_source_file(rel) {

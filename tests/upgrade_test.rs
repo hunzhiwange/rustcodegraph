@@ -1004,6 +1004,14 @@ mod index_extraction_version_stamp_is_index_stale {
             &(EXTRACTION_VERSION - 1).to_string(),
         );
         assert!(codegraph.is_index_stale());
+        fs::write(dir.path().join("b.ts"), "export function added() {}").unwrap();
+        assert_eq!(codegraph.sync(Default::default()).files_added, 1);
+        assert!(
+            codegraph.is_index_stale(),
+            "a partial sync did not rebuild a.ts"
+        );
+        assert!(codegraph.index_all(Default::default()).success);
+        assert!(!codegraph.is_index_stale());
         codegraph.close();
     }
 }

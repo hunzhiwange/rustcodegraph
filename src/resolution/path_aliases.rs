@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AliasPattern {
     pub prefix: String,
     pub suffix: String,
@@ -16,7 +16,7 @@ pub struct AliasPattern {
     pub replacements: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AliasMap {
     pub base_url: String,
     pub patterns: Vec<AliasPattern>,
@@ -179,8 +179,13 @@ pub fn apply_aliases(import_path: &str, aliases: &AliasMap, project_root: &str) 
 
         let captured = if pattern.has_wildcard {
             // wildcard 只替换第一处 `*`，与 TS paths 的单星号常见用法保持一致。
-            let end = import_path.len().saturating_sub(pattern.suffix.len());
-            import_path[pattern.prefix.len()..end].to_string()
+            // The prefix and suffix must match disjoint portions. They can
+            // each match "abc" for "ab*bc" without matching the whole rule.
+            let Some(capture) = import_path[pattern.prefix.len()..].strip_suffix(&pattern.suffix)
+            else {
+                continue;
+            };
+            capture.to_owned()
         } else if import_path == pattern.prefix {
             String::new()
         } else {

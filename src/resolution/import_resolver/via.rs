@@ -76,6 +76,56 @@ pub fn resolve_via_import(
         return Some(resolved(reference, &file_node.id, 0.9, ResolvedBy::Import));
     }
 
+    if matches!(
+        reference.language,
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+    ) {
+        // A bare module specifier needs its own file edge, even when the
+        // requested symbol is missing. Sync follows this edge on later edits.
+        if reference.reference_kind == ReferenceKind::Exports
+            || (reference.reference_kind == ReferenceKind::Imports
+                && reference.candidates.is_none()
+                && !reference.reference_name.starts_with('.')
+                && (reference.reference_name.contains('/')
+                    || context
+                        .shared_import_mappings(&reference.file_path, reference.language)
+                        .iter()
+                        .any(|imp| imp.source == reference.reference_name)))
+        {
+            let path = resolve_import_path(
+                &reference.reference_name,
+                &reference.file_path,
+                reference.language,
+                context,
+            )?;
+            let target = context
+                .get_nodes_in_file(&path)
+                .into_iter()
+                .find(|node| node.kind == NodeKind::File)?;
+            return Some(resolved(reference, &target.id, 0.9, ResolvedBy::Import));
+        }
+        if reference.reference_kind == ReferenceKind::Imports
+            && let Some(source) = reference.candidates.as_ref().and_then(|c| c.first())
+        {
+            let path =
+                resolve_import_path(source, &reference.file_path, reference.language, context)?;
+            let target = find_exported_symbol(
+                &path,
+                SymbolWant {
+                    is_default: false,
+                    is_namespace: false,
+                    exported_name: reference.reference_name.clone(),
+                    member_name: None,
+                },
+                reference.language,
+                context,
+                &mut HashSet::new(),
+                0,
+            )?;
+            return Some(resolved(reference, &target.id, 0.9, ResolvedBy::Import));
+        }
+    }
+
     let imports = context.shared_import_mappings(&reference.file_path, reference.language);
     if imports.is_empty() && context.read_file(&reference.file_path).is_none() {
         return None;

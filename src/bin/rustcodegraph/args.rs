@@ -53,6 +53,39 @@ pub(crate) fn command_path_arg(args: &[String]) -> Option<String> {
     positional_args(args).into_iter().nth(1)
 }
 
+/// Project commands have exactly one optional path. Never let a malformed
+/// explicit target fall back to the working directory or its nearest index.
+pub(crate) fn project_path_arg(args: &[String]) -> Result<Option<String>, String> {
+    let mut positional = positional_args(args).into_iter().skip(1);
+    let mut path = positional.next();
+    if positional.next().is_some() {
+        return Err("Specify only one project path".into());
+    }
+    for (i, arg) in args.iter().enumerate() {
+        let value = match arg.as_str() {
+            "-p" | "--path" => args
+                .get(i + 1)
+                .filter(|v| !v.starts_with('-'))
+                .map(String::as_str)
+                .ok_or("Missing project path after -p/--path")?,
+            _ => match arg
+                .strip_prefix("-p=")
+                .or_else(|| arg.strip_prefix("--path="))
+            {
+                Some(value) => value,
+                None => continue,
+            },
+        };
+        if path.replace(value.to_owned()).is_some() {
+            return Err("Specify only one project path".into());
+        }
+    }
+    if path.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Err("Project path cannot be empty".into());
+    }
+    Ok(path)
+}
+
 pub(crate) fn query_arg(args: &[String]) -> Option<String> {
     positional_args(args).into_iter().nth(1)
 }

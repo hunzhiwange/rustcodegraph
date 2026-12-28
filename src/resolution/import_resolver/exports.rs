@@ -28,12 +28,33 @@ pub(super) fn find_exported_symbol(
     visited: &mut HashSet<String>,
     depth: usize,
 ) -> Option<Node> {
-    // 限制深度并记录 visited，避免 barrel 循环让单次解析无限递归。
-    if depth > REEXPORT_MAX_DEPTH || !visited.insert(file_path.to_string()) {
+    let target_name = if want.is_namespace {
+        want.member_name.as_deref()?
+    } else if want.is_default {
+        "default"
+    } else {
+        &want.exported_name
+    };
+    if depth > REEXPORT_MAX_DEPTH || !visited.insert(format!("{file_path}\0{target_name}")) {
         return None;
     }
     let nodes_in_file = context.get_nodes_in_file(file_path);
-    if want.is_default {
+    let re_exports = context.get_re_exports(file_path, language);
+    if target_name != "default" {
+        let has_default = re_exports.iter().any(|entry| matches!(entry,
+            ReExport::Named {exported_name, original_name, source} if source.is_empty() && exported_name=="default" && original_name==target_name));
+        if !has_default
+            && let Some(direct) = nodes_in_file
+                .iter()
+                .find(|node| node.name == target_name && node.is_exported.unwrap_or(false))
+        {
+            return Some(direct.clone());
+        }
+    } else if !matches!(
+        crate::extraction::grammars::detect_language(file_path, None),
+        Language::JavaScript | Language::Jsx | Language::TypeScript | Language::Tsx
+    ) {
+        // Single-file components may expose an implicit default export.
         if let Some(direct) = nodes_in_file
             .iter()
             .find(|node| node.is_exported.unwrap_or(false) && node.kind == NodeKind::Component)
@@ -46,30 +67,8 @@ pub(super) fn find_exported_symbol(
         {
             return Some(direct.clone());
         }
-    } else if want.is_namespace {
-        if let Some(member_name) = &want.member_name
-            && let Some(direct) = nodes_in_file
-                .iter()
-                .find(|node| node.name == *member_name && node.is_exported.unwrap_or(false))
-        {
-            return Some(direct.clone());
-        }
-    } else if let Some(direct) = nodes_in_file
-        .iter()
-        .find(|node| node.name == want.exported_name && node.is_exported.unwrap_or(false))
-    {
-        return Some(direct.clone());
     }
 
-    let re_exports = context.get_re_exports(file_path, language);
-    if re_exports.is_empty() {
-        return None;
-    }
-    let target_name = if want.is_default {
-        "default"
-    } else {
-        &want.exported_name
-    };
     for re_export in &re_exports {
         if let ReExport::Named {
             exported_name,
@@ -79,6 +78,21 @@ pub(super) fn find_exported_symbol(
         {
             if exported_name != target_name {
                 continue;
+            }
+            if source.is_empty() {
+                return nodes_in_file
+                    .iter()
+                    .find(|node| {
+                        node.name == *original_name
+                            && !matches!(
+                                node.kind,
+                                NodeKind::File
+                                    | NodeKind::Import
+                                    | NodeKind::Export
+                                    | NodeKind::Method
+                            )
+                    })
+                    .cloned();
             }
             let Some(next) = resolve_import_path(source, file_path, language, context) else {
                 continue;
@@ -100,6 +114,10 @@ pub(super) fn find_exported_symbol(
                 return chained;
             }
         }
+    }
+    // ES export * does not forward the default binding.
+    if target_name == "default" {
+        return None;
     }
     for re_export in &re_exports {
         if let ReExport::Wildcard { source } = re_export {

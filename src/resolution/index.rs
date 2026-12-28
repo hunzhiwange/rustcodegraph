@@ -41,6 +41,10 @@ pub struct ReferenceResolver<'db> {
     frameworks: Vec<Box<dyn FrameworkResolver>>,
     deferred_chain_refs: Vec<UnresolvedRef>,
     deferred_this_member_refs: Vec<UnresolvedRef>,
+    // Only the batched DB path owns queue IDs. In-memory resolution can
+    // populate the same deferred lists without any database rows.
+    deferred_chain_ids: Vec<i64>,
+    deferred_this_member_ids: Vec<i64>,
     razor_usings_cache: HashMap<String, Vec<String>>,
     js_bindings: HashMap<String, js_bindings::Bindings>,
     js_analysis_count: usize,

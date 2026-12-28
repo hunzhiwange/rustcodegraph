@@ -7,7 +7,7 @@ mod schema_v2_migration {
             return;
         }
 
-        assert_eq!(CURRENT_SCHEMA_VERSION, 5);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 6);
     }
 
     #[test]

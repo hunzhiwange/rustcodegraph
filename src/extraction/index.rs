@@ -13,6 +13,7 @@ mod ignore;
 mod orchestrator;
 mod results;
 
+pub(crate) use self::discovery::try_scan_directory;
 pub use self::discovery::{scan_directory, scan_directory_async};
 pub use self::helpers::hash_content;
 pub use self::ignore::{

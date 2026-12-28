@@ -179,6 +179,243 @@ mod sync_module {
             use super::*;
 
             #[test]
+            fn edit_during_parsing_is_detected_by_the_next_sync() {
+                let mut fixture = Fixture::sync_functionality();
+                let mut edited = false;
+                let result = fixture
+                    .cg
+                    .index_all_with_progress(Default::default(), |event| {
+                        if event.current_file.as_deref() == Some("src/index.ts") {
+                            fixture
+                                .project
+                                .write_src("index.ts", "export function savedDuringParse() {}");
+                            edited = true;
+                        }
+                    });
+                assert!(result.success && edited);
+                assert_eq!(fixture.cg.sync(Default::default()).files_modified, 1);
+                assert_eq!(fixture.cg.get_nodes_by_name("savedDuringParse").len(), 1);
+            }
+
+            #[test]
+            fn non_utf8_sources_do_not_block_other_changes_or_leave_stale_nodes() {
+                let mut fixture = Fixture::git_based_sync();
+                let src = fixture.project.src();
+                fs::write(src.join("legacy.ts"), [0xff, 0xfe]).unwrap();
+                fixture
+                    .project
+                    .write_src("next.ts", "export function next() {}");
+                assert_eq!(fixture.cg.get_changed_files().added, ["src/next.ts"]);
+                assert_eq!(fixture.cg.sync(Default::default()).files_added, 1);
+                assert_eq!(fixture.cg.get_nodes_by_name("next").len(), 1);
+
+                fs::write(src.join("index.ts"), [0xfe, 0xff]).unwrap();
+                fixture
+                    .project
+                    .write_src("next.ts", "export function updated() {}");
+                let result = fixture
+                    .cg
+                    .sync_watch_batch_with_progress(
+                        &[
+                            "src/index.ts".into(),
+                            "src/next.ts".into(),
+                            "src/legacy.ts".into(),
+                        ],
+                        |_| {},
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (
+                        result.files_checked,
+                        result.files_modified,
+                        result.files_removed
+                    ),
+                    (3, 1, 1)
+                );
+                assert!(fixture.cg.get_nodes_by_name("hello").is_empty());
+                assert_eq!(fixture.cg.get_nodes_by_name("updated").len(), 1);
+                assert!(
+                    fixture
+                        .cg
+                        .sync(Default::default())
+                        .changed_file_paths
+                        .is_none()
+                );
+                fixture
+                    .project
+                    .write_src("index.ts", "export function recovered() {}");
+                assert_eq!(fixture.cg.sync(Default::default()).files_added, 1);
+                assert_eq!(fixture.cg.get_nodes_by_name("recovered").len(), 1);
+            }
+
+            #[test]
+            fn same_size_edits_within_one_millisecond_are_detected() {
+                let mut fixture = Fixture::sync_functionality();
+                let path = fixture.project.src().join("index.ts");
+                let save = |name: &str, nanos| {
+                    fs::write(&path, format!("export function {name}() {{}}")).unwrap();
+                    let time = UNIX_EPOCH + std::time::Duration::new(1_700_000_000, nanos);
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_modified(time)
+                        .unwrap();
+                    fs::metadata(&path).unwrap().modified().unwrap()
+                };
+                let first = save("before", 111_000);
+                assert!(fixture.cg.index_all(Default::default()).success);
+                let second = save("afterX", 611_000);
+                if first == second {
+                    // The filesystem itself doesn't expose sub-ms timestamps.
+                    return;
+                }
+                assert_eq!(fixture.cg.get_changed_files().modified, ["src/index.ts"]);
+                assert_eq!(
+                    fixture
+                        .cg
+                        .try_sync(Default::default())
+                        .unwrap()
+                        .files_modified,
+                    1
+                );
+                assert_eq!(fixture.cg.get_nodes_by_name("afterX").len(), 1);
+                assert!(fixture.cg.get_changed_files().modified.is_empty());
+            }
+
+            #[test]
+            fn restored_target_reconnects_only_live_callers_across_reopens() {
+                let mut fixture = Fixture::git_based_sync();
+                fixture.project.write_src(
+                    "consumer.ts",
+                    "import { hello } from './index';\nexport function run() { return hello(); }",
+                );
+                let graph = &mut fixture.cg;
+                assert!(graph.index_all(Default::default()).success);
+                let calls = |graph: &mut CodeGraph| {
+                    let caller = graph.get_nodes_by_name("run").pop().unwrap();
+                    graph
+                        .get_outgoing_edges(&caller.id)
+                        .into_iter()
+                        .filter(|e| e.kind == rustcodegraph::EdgeKind::Calls)
+                        .map(|e| graph.get_node(&e.target).unwrap().name)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(calls(graph), ["hello"]);
+                let new_target = "// moved\nexport function hello(name?: string) { return name; }";
+                fixture.project.write_src("index.ts", new_target);
+                graph.try_sync(Default::default()).unwrap();
+                assert_eq!(calls(graph), ["hello"]);
+                for keep_call in [true, false] {
+                    fixture.project.remove_src("index.ts");
+                    assert_eq!(graph.try_sync(Default::default()).unwrap().files_removed, 1);
+                    assert!(calls(graph).is_empty());
+                    graph.close();
+                    *graph = CodeGraph::open_sync(fixture.project.path()).unwrap();
+                    if !keep_call {
+                        fixture.project.write_src(
+                            "consumer.ts",
+                            "// no dependency\nexport function run() { return 0; }",
+                        );
+                        graph.try_sync(Default::default()).unwrap();
+                    }
+                    fixture.project.write_src("index.ts", new_target);
+                    let result = graph
+                        .sync_watch_batch_with_progress(&["src/index.ts".into()], |_| {})
+                        .unwrap();
+                    assert_eq!((result.files_checked, result.files_added), (1, 1));
+                    if keep_call {
+                        assert_eq!(calls(graph), ["hello"]);
+                    } else {
+                        assert!(calls(graph).is_empty());
+                    }
+                    let db = rusqlite::Connection::open(
+                        fixture
+                            .project
+                            .path()
+                            .join(".rustcodegraph/rustcodegraph.db"),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        db.query_row("SELECT count(*) FROM pending_incoming", [], |r| r
+                            .get::<_, i64>(0))
+                            .unwrap(),
+                        0
+                    );
+                }
+            }
+
+            #[test]
+            fn unchanged_callers_keep_links_when_the_target_body_or_line_changes() {
+                let mut fixture = Fixture::git_based_sync();
+                fixture.project.write_src(
+                    "consumer.ts",
+                    "import { hello } from './index';\nexport function run() { return hello(); }",
+                );
+                let graph = &mut fixture.cg;
+                assert!(graph.index_all(Default::default()).success);
+                let links = |graph: &mut CodeGraph| {
+                    let mut links = Vec::new();
+                    for target in graph.get_nodes_in_file("src/index.ts") {
+                        for edge in graph.get_incoming_edges(&target.id) {
+                            let source = graph.get_node(&edge.source).unwrap();
+                            if source.file_path == "src/consumer.ts" {
+                                links.push((
+                                    source.name,
+                                    format!("{:?}", edge.kind),
+                                    target.name.clone(),
+                                    edge.line,
+                                    edge.column,
+                                ));
+                            }
+                        }
+                    }
+                    links.sort();
+                    links
+                };
+                let expected = links(graph);
+                assert!(
+                    expected.iter().any(|(from, kind, to, ..)| from == "run"
+                        && kind == "Calls"
+                        && to == "hello")
+                );
+                assert!(expected.iter().any(|(_, kind, ..)| kind == "Imports"));
+                fixture
+                    .project
+                    .write_src("index.ts", "export function hello() { return 42; }");
+                let result = graph.sync(Default::default());
+                assert_eq!(result.files_modified, 1);
+                assert_eq!(links(graph), expected);
+                fixture.project.write_src(
+                    "index.ts",
+                    "// moved\nexport function hello() { return 123; }",
+                );
+                let result = graph
+                    .sync_watch_batch_with_progress(&["src/index.ts".into()], |_| {})
+                    .unwrap();
+                assert_eq!((result.files_checked, result.files_modified), (1, 1));
+                assert_eq!(links(graph), expected);
+                assert!(graph.index_all(Default::default()).success);
+                assert_eq!(links(graph), expected);
+
+                // The caller is edited in the same batch, with its node ID unchanged.
+                fixture.project.write_src(
+                    "consumer.ts",
+                    "import { hello } from './index';\nexport function run() { return 0; }",
+                );
+                fixture
+                    .project
+                    .write_src("index.ts", "export function hello() { return 4; }");
+                assert_eq!(graph.sync(Default::default()).files_modified, 2);
+                assert!(!links(graph).iter().any(|(_, kind, ..)| kind == "Calls"));
+                fixture
+                    .project
+                    .write_src("index.ts", "export function renamed() {}");
+                assert_eq!(graph.sync(Default::default()).files_modified, 1);
+                assert!(!links(graph).iter().any(|(_, _, to, ..)| to == "renamed"));
+            }
+
+            #[test]
             fn should_reindex_added_files() {
                 let mut fixture = Fixture::sync_functionality();
                 fixture

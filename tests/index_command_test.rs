@@ -112,6 +112,283 @@ impl Drop for TempDir {
 }
 
 #[test]
+fn sync_upgrades_a_v5_database_without_losing_existing_nodes() {
+    let dir = TempDir::new("codegraph-upgrade-v5-");
+    run_codegraph(&["init", "-i"], dir.path());
+    let original = graph_counts(dir.path());
+    let path = dir.path().join(".rustcodegraph/rustcodegraph.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DROP TABLE pending_incoming;
+        ALTER TABLE files DROP COLUMN modified_sub_ms;
+        UPDATE schema_versions SET version=5 WHERE version=6;",
+    )
+    .unwrap();
+    drop(db);
+    let output = run_codegraph_raw(&["sync"], dir.path());
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Synced 0 changed"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Preparing timestamp update"), "{stderr}");
+    assert!(
+        stderr.contains("Updating verified timestamps  2/2"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Saving verified timestamps"), "{stderr}");
+    let second = run_codegraph_raw(&["sync"], dir.path());
+    assert!(second.status.success(), "{second:?}");
+    assert!(!String::from_utf8_lossy(&second.stderr).contains("Updating verified timestamps"));
+    assert_eq!(graph_counts(dir.path()), original);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("SELECT MAX(version) FROM schema_versions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        6
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM pending_incoming", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.prepare("SELECT modified_sub_ms FROM files").unwrap();
+}
+
+#[test]
+fn locked_index_is_never_replaced_by_init() {
+    let dir = TempDir::new("codegraph-busy-init-");
+    run_codegraph(&["init", "-i"], dir.path());
+    let original = graph_counts(dir.path());
+    assert!(original.nodes > 0);
+    let db =
+        rusqlite::Connection::open(dir.path().join(".rustcodegraph/rustcodegraph.db")).unwrap();
+    // Rollback journal mode makes a schema query wait behind an exclusive writer.
+    db.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+        .unwrap();
+    let output = run_codegraph_raw(&["init"], dir.path());
+    db.execute_batch("ROLLBACK").unwrap();
+    drop(db);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(graph_counts(dir.path()), original);
+    run_codegraph(&["init"], dir.path());
+    assert_eq!(graph_counts(dir.path()), original);
+}
+
+#[test]
+fn sdk_initializes_outside_the_source_checkout() {
+    const CHILD: &str = "RCG_TEST_SDK_INIT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let mut graph = CodeGraph::init_sync(std::env::current_dir().unwrap()).unwrap();
+        assert!(graph.index_all(Default::default()).success);
+        assert!(!graph.get_nodes_by_name("greet").is_empty());
+        graph.close();
+        return;
+    }
+    let dir = TempDir::new("codegraph-sdk-init-");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "sdk_initializes_outside_the_source_checkout"])
+        .env(CHILD, "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(graph_counts(dir.path()).nodes > 0);
+}
+
+#[test]
+fn cross_file_links_match_rebuild_after_moving_declarations() {
+    let dir = TempDir::new("codegraph-move-");
+    let java = dir.path().join("Lib.java");
+    let declaration = "class Lib {\n  static int alpha() {return 1;}\n}\n";
+    fs::write(&java, declaration).unwrap();
+    fs::write(
+        dir.path().join("Client.java"),
+        "class Client {\n int caller() { return Lib.alpha(); }\n}\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("lib.py"), "def compute():\n    return 1\n").unwrap();
+    fs::write(
+        dir.path().join("client.py"),
+        "from lib import compute\ndef run():\n    return compute()\n",
+    )
+    .unwrap();
+    run_codegraph(&["init", "-i"], dir.path());
+    let db =
+        rusqlite::Connection::open(dir.path().join(".rustcodegraph/rustcodegraph.db")).unwrap();
+    let links = || {
+        db.prepare(
+            "SELECT s.id, t.id, e.kind, e.metadata FROM edges e
+            JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+            WHERE s.file_path <> t.file_path ORDER BY 1,2,3,4",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    fs::write(&java, format!("\n{declaration}")).unwrap();
+    run_codegraph(&["sync"], dir.path());
+    let incremental = links();
+    assert!(
+        incremental
+            .iter()
+            .any(|(_, target, _, _)| target.starts_with("Lib.java:"))
+    );
+    for (_, _, _, metadata) in &incremental {
+        if let Some(raw) = metadata {
+            let sorted: std::collections::BTreeMap<String, serde_json::Value> =
+                serde_json::from_str(raw).unwrap();
+            assert_eq!(&serde_json::to_string(&sorted).unwrap(), raw);
+        }
+    }
+    run_codegraph(&["index"], dir.path());
+    assert_eq!(incremental, links());
+}
+
+#[test]
+fn project_commands_respect_the_explicit_path_from_another_project() {
+    let cwd = TempDir::new("codegraph-current-");
+    let target = TempDir::new("codegraph-target-");
+    let path = target.path().to_str().unwrap();
+    let path_arg = format!("--path={path}");
+    run_codegraph(&["init", "-i"], cwd.path());
+    run_codegraph(&["init", "-p", path], cwd.path());
+    assert!(
+        target
+            .path()
+            .join(".rustcodegraph/rustcodegraph.db")
+            .is_file()
+    );
+    run_codegraph(&["index", "-q", "--path", path], cwd.path());
+    assert!(graph_counts(target.path()).nodes > 0);
+    fs::write(target.path().join("new.ts"), "export function newFile() {}").unwrap();
+    let summary = run_codegraph(&["sync", "-p", path], cwd.path());
+    assert!(summary.contains("1 added"), "{summary}");
+    let status = run_codegraph(&["status", "--json", &path_arg], cwd.path());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&status).unwrap()["fileCount"],
+        3
+    );
+
+    let lock = ".rustcodegraph/rustcodegraph.lock";
+    fs::write(cwd.path().join(lock), "current").unwrap();
+    fs::write(target.path().join(lock), "target").unwrap();
+    run_codegraph(&["unlock", "-p", path], cwd.path());
+    assert!(!target.path().join(lock).exists());
+    assert!(cwd.path().join(lock).is_file());
+    for args in [
+        vec!["uninit", "-f", "-p"],
+        vec!["uninit", "--path", "--force"],
+        vec!["uninit", "-f", "--path="],
+        vec!["uninit", "-f", path, "--path", "."],
+    ] {
+        assert!(!run_codegraph_raw(&args, cwd.path()).status.success());
+    }
+    assert!(target.path().join(".rustcodegraph").is_dir());
+    run_codegraph(&["uninit", "--force", &path_arg], cwd.path());
+    assert!(!target.path().join(".rustcodegraph").exists());
+    assert!(cwd.path().join(lock).is_file());
+}
+
+#[test]
+fn sync_retries_unfinished_reference_batches_without_another_edit() {
+    let dir = TempDir::new("codegraph-sync-queue-");
+    run_codegraph(&["init", "-i"], dir.path());
+    let db =
+        rusqlite::Connection::open(dir.path().join(".rustcodegraph/rustcodegraph.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_ack BEFORE DELETE ON unresolved_refs BEGIN SELECT RAISE(ABORT, 'failed queue write'); END").unwrap();
+    fs::write(
+        dir.path().join("other.ts"),
+        "import { greet } from './a';\nexport function other() { return greet('hello'); }",
+    )
+    .unwrap();
+    let output = run_codegraph_raw(&["sync"], dir.path());
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed queue write"));
+    let pending = || {
+        db.query_row("SELECT COUNT(*) FROM unresolved_refs", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert!(pending() > 0);
+    db.execute_batch("DROP TRIGGER fail_ack").unwrap();
+    let retry = run_codegraph_raw(&["sync"], dir.path());
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(String::from_utf8_lossy(&retry.stderr).contains("Checking pending references"));
+    assert!(String::from_utf8_lossy(&retry.stderr).contains("Queued references"));
+    assert_eq!(pending(), 0);
+    let calls = db.query_row(
+        "SELECT COUNT(*) FROM edges e JOIN nodes s ON e.source = s.id JOIN nodes t ON e.target = t.id
+         WHERE e.kind = 'calls' AND s.name = 'other' AND t.name = 'greet'",
+        [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn sync_reports_failed_writes_and_retries_the_change() {
+    let dir = TempDir::new("codegraph-sync-failure-");
+    run_codegraph(&["init", "-i"], dir.path());
+    let db =
+        rusqlite::Connection::open(dir.path().join(".rustcodegraph/rustcodegraph.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_sync BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT, 'failed test write'); END").unwrap();
+    fs::write(dir.path().join("a.ts"), "export function changed() {}").unwrap();
+    let output = run_codegraph_raw(&["sync"], dir.path());
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Synced"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed test write"));
+    db.execute_batch("DROP TRIGGER fail_sync").unwrap();
+    assert!(run_codegraph(&["sync"], dir.path()).contains("1 modified"));
+}
+
+#[test]
+fn failed_git_listing_preserves_the_existing_index() {
+    let dir = TempDir::new("codegraph-git-list-");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    run_codegraph(&["init", "-i"], dir.path());
+    let before = graph_counts(dir.path());
+    assert!(before.edges > 0);
+    // Only the child receives the invalid Git index. The actual repository
+    // and concurrent tests retain their normal Git state.
+    let invalid = dir.path().join("invalid-index");
+    fs::write(&invalid, "incomplete").unwrap();
+    for command in ["sync", "index"] {
+        let result = Command::new(BIN)
+            .arg(command)
+            .current_dir(dir.path())
+            .env("GIT_INDEX_FILE", &invalid)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("git ls-files"),
+            "{result:?}"
+        );
+        assert_eq!(graph_counts(dir.path()), before);
+    }
+    fs::remove_file(dir.path().join("a.ts")).unwrap();
+    fs::remove_file(dir.path().join("b.ts")).unwrap();
+    assert!(run_codegraph(&["sync"], dir.path()).contains("2 removed"));
+    assert_eq!(graph_counts(dir.path()).nodes, 0);
+}
+
+#[test]
 fn index_and_sync_do_not_refresh_the_git_index() {
     let temp_dir = TempDir::new("codegraph-git-index-");
     for args in [&["init", "-q"][..], &["add", "a.ts"][..]] {
@@ -341,6 +618,12 @@ mod codegraph_index_full_re_index_keeps_the_graph_populated_874 {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("Scanning changes"), "{stderr}");
         assert!(stderr.contains("Parsing code"), "{stderr}");
+        assert!(
+            stderr.contains("Recording changed paths  1/1  100%"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("Saving incoming references"), "{stderr}");
+        assert!(stderr.contains("Restoring incoming references"), "{stderr}");
         assert!(
             stderr.contains("Clearing changed files  1/1  100%"),
             "{stderr}"

@@ -97,10 +97,7 @@ pub(super) fn dedupe_facade_edges(edges: &mut Vec<Edge>, progress: &mut IndexPro
         let metadata = if edge.kind == EdgeKind::Calls {
             String::new()
         } else {
-            edge.metadata
-                .as_ref()
-                .and_then(|metadata| serde_json::to_string(metadata).ok())
-                .unwrap_or_default()
+            json_string_option(edge.ordered_metadata().as_ref()).unwrap_or_default()
         };
         seen.insert(format!(
             "{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
@@ -154,10 +151,7 @@ pub(super) fn facade_edge_name_dedupe_key(edge: &Edge, by_id: &HashMap<&str, &No
     let metadata = if edge.kind == EdgeKind::Calls {
         String::new()
     } else {
-        edge.metadata
-            .as_ref()
-            .and_then(|metadata| serde_json::to_string(metadata).ok())
-            .unwrap_or_default()
+        json_string_option(edge.ordered_metadata().as_ref()).unwrap_or_default()
     };
     format!("{source_name}|{target_name}|{:?}|{metadata}", edge.kind)
 }

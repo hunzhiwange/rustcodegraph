@@ -69,6 +69,49 @@ fn case_013_failed_batches_do_not_hide_later_references() {
 }
 
 #[test]
+fn repeated_calls_crossing_a_batch_boundary_are_all_processed() {
+    let dir = std::env::temp_dir().join(format!("rcg013-sites-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut db = DatabaseConnection::initialize(dir.join("graph.db")).unwrap();
+    let mut queries = QueryBuilder::new(db.get_db());
+    for name in ["source", "target"] {
+        queries.insert_node(&make_node_named(name, name)).unwrap();
+    }
+    for line in 1..=3 {
+        queries
+            .insert_unresolved_ref(&UnresolvedReference {
+                from_node_id: "source".into(),
+                reference_name: "target".into(),
+                reference_kind: ReferenceKind::Calls,
+                line,
+                column: 0,
+                file_path: Some("a.ts".into()),
+                language: Some(Language::TypeScript),
+                candidates: None,
+            })
+            .unwrap();
+    }
+    let mut resolver = ReferenceResolver::new(dir.to_string_lossy(), queries);
+    let mut progress = Vec::new();
+    let result = resolver
+        .resolve_and_persist_batched(Some(&mut |done, total| progress.push((done, total))), 1);
+    let mut lines: Vec<_> = resolver
+        .queries
+        .get_outgoing_edges("source", None, None)
+        .unwrap()
+        .iter()
+        .map(|e| e.line.unwrap())
+        .collect();
+    lines.sort_unstable();
+    drop(resolver);
+    db.close().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(result.stats.total, 3);
+    assert_eq!(progress.last(), Some(&(3, 3)));
+    assert_eq!(lines, [1, 2, 3]);
+}
+
+#[test]
 fn edge_and_queue_writes_roll_back_together_and_respect_outer_transaction() {
     let dir = std::env::temp_dir().join(format!("rcg013-atomic-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -92,6 +135,19 @@ fn edge_and_queue_writes_roll_back_together_and_respect_outer_transaction() {
     db.get_db().exec("CREATE TRIGGER fail_ack BEFORE DELETE ON unresolved_refs BEGIN SELECT RAISE(ABORT, 'test'); END").unwrap();
     let mut resolver =
         ReferenceResolver::new(dir.to_string_lossy(), QueryBuilder::new(db.get_db()));
+    let refs = resolver.queries.get_unresolved_references().unwrap();
+    resolver.resolve_and_persist(&refs, None);
+    assert!(
+        resolver
+            .queries
+            .get_outgoing_edges("source", None, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        resolver.queries.get_unresolved_references_count().unwrap(),
+        1
+    );
     resolver.resolve_and_persist_batched(None, 10);
     assert!(
         resolver

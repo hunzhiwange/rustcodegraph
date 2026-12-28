@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 use crate::db::queries::QueryBuilder;
 use crate::extraction::grammars::{
@@ -9,13 +10,13 @@ use crate::extraction::grammars::{
     load_grammars_for_languages,
 };
 use crate::extraction::tree_sitter::extract_from_source;
-use crate::types::{ExtractionError, ExtractionResult, Language};
+use crate::types::{ExtractionError, ExtractionResult, ExtractionSeverity, FileRecord, Language};
 
 use super::constants::{
     FILE_IO_BATCH_SIZE, MAX_FILE_SIZE, PARSE_TIMEOUT_MS, WORKER_RECYCLE_INTERVAL,
 };
-use super::discovery::{get_git_changed_files, scan_directory};
-use super::helpers::{extraction_error, hash_content, tracked_files_placeholder};
+use super::discovery::try_scan_directory;
+use super::helpers::{extraction_error, hash_content};
 use super::results::{GitChanges, IndexPhase, IndexProgress, IndexResult, SyncResult};
 
 /// 负责把“发现文件 -> 解析源码 -> 写入图存储 -> 增量同步”串成一个稳定入口。
@@ -24,7 +25,7 @@ use super::results::{GitChanges, IndexPhase, IndexProgress, IndexResult, SyncRes
 /// MCP 服务都能复用同一套索引语义。
 pub struct ExtractionOrchestrator<'db> {
     root_dir: PathBuf,
-    queries: QueryBuilder<'db>,
+    queries: RefCell<QueryBuilder<'db>>,
     detected_framework_names: Option<Vec<String>>,
 }
 
@@ -32,18 +33,15 @@ impl<'db> ExtractionOrchestrator<'db> {
     pub fn new(root_dir: impl Into<PathBuf>, queries: QueryBuilder<'db>) -> Self {
         Self {
             root_dir: root_dir.into(),
-            queries,
+            queries: RefCell::new(queries),
             detected_framework_names: None,
         }
     }
 
-    fn ensure_detected_frameworks(&mut self, files: Option<&[String]>) -> Vec<String> {
+    fn ensure_detected_frameworks(&mut self) -> Vec<String> {
         if let Some(names) = &self.detected_framework_names {
             return names.clone();
         }
-        let _files = files
-            .map(|files| files.to_vec())
-            .unwrap_or_else(|| scan_directory(&self.root_dir, None));
         // 框架探测后续会接到这里；现在保留缓存边界，确保同一次索引中每个文件
         // 传给 extract_from_source 的框架集合一致。
         self.detected_framework_names = Some(Vec::new());
@@ -73,9 +71,23 @@ impl<'db> ExtractionOrchestrator<'db> {
                 Some(file),
             );
         };
-        let files = scan_directory(&self.root_dir, Some(&mut scan_cb));
+        let files = match self.source_files(&mut Some(&mut scan_cb)) {
+            Ok(files) => files,
+            Err(error) => {
+                return IndexResult {
+                    success: false,
+                    files_indexed: 0,
+                    files_skipped: 0,
+                    files_errored: 1,
+                    nodes_created: 0,
+                    edges_created: 0,
+                    errors: vec![error],
+                    duration_ms: start.elapsed().as_millis() as u64,
+                };
+            }
+        };
         self.detected_framework_names = None;
-        let framework_names = self.ensure_detected_frameworks(Some(&files));
+        let framework_names = self.ensure_detected_frameworks();
 
         emit_progress(&mut on_progress, IndexPhase::Parsing, 0, files.len(), None);
         let mut languages = files
@@ -107,7 +119,11 @@ impl<'db> ExtractionOrchestrator<'db> {
                         total_edges += result.edges.len();
                     }
                     Err(error) => {
-                        files_skipped += 1;
+                        if error.code.as_deref() == Some("database_error") {
+                            files_errored += 1;
+                        } else {
+                            files_skipped += 1;
+                        }
                         errors.push(error);
                     }
                 }
@@ -121,6 +137,32 @@ impl<'db> ExtractionOrchestrator<'db> {
             }
         }
 
+        // Do not prune based on an incomplete scan or a failed replacement.
+        if errors.is_empty() {
+            let queries = self.queries.get_mut();
+            let cleanup = queries.with_savepoint(|q| {
+                let tracked = q.get_all_file_paths()?;
+                let total = tracked.len();
+                emit_progress(&mut on_progress, IndexPhase::Storing, 0, total, None);
+                for (idx, path) in tracked.into_iter().enumerate() {
+                    if files.binary_search(&path).is_err() {
+                        q.delete_file(&path)?;
+                    }
+                    emit_progress(
+                        &mut on_progress,
+                        IndexPhase::Storing,
+                        idx + 1,
+                        total,
+                        Some(path),
+                    );
+                }
+                Ok(())
+            });
+            if let Err(err) = cleanup {
+                files_errored += 1;
+                errors.push(extraction_error(err.to_string(), None, "database_error"));
+            }
+        }
         emit_progress(
             &mut on_progress,
             IndexPhase::Resolving,
@@ -146,7 +188,7 @@ impl<'db> ExtractionOrchestrator<'db> {
 
     pub async fn index_files(&mut self, file_paths: &[String]) -> IndexResult {
         let start = Instant::now();
-        let framework_names = self.ensure_detected_frameworks(Some(file_paths));
+        let framework_names = self.ensure_detected_frameworks();
         let mut out = IndexResult {
             success: true,
             files_indexed: 0,
@@ -178,7 +220,7 @@ impl<'db> ExtractionOrchestrator<'db> {
     }
 
     pub async fn index_file(&mut self, relative_path: &str) -> ExtractionResult {
-        let framework_names = self.ensure_detected_frameworks(None);
+        let framework_names = self.ensure_detected_frameworks();
         self.index_file_inner(relative_path, &framework_names)
             .await
             .unwrap_or_else(|error| ExtractionResult {
@@ -195,7 +237,7 @@ impl<'db> ExtractionOrchestrator<'db> {
         relative_path: &str,
         content: &str,
     ) -> ExtractionResult {
-        let framework_names = self.ensure_detected_frameworks(None);
+        let framework_names = self.ensure_detected_frameworks();
         let language = detect_language(relative_path, Some(content));
         if !is_language_supported(language) {
             return ExtractionResult {
@@ -218,7 +260,16 @@ impl<'db> ExtractionOrchestrator<'db> {
             Some(&framework_names),
         );
         // 即便内容来自 watcher/调用方内存，也通过同一写入路径保持图数据一致。
-        self.store_extraction_result(relative_path, content, &result);
+        let mut result = result;
+        if !result
+            .errors
+            .iter()
+            .any(|e| e.severity == ExtractionSeverity::Error)
+            && let Err(error) =
+                self.store_extraction_result(relative_path, content, language, 0, &result)
+        {
+            result.errors.push(error);
+        }
         result
     }
 
@@ -258,7 +309,12 @@ impl<'db> ExtractionOrchestrator<'db> {
             Some(language),
             Some(framework_names),
         );
-        self.store_extraction_result(relative_path, &content, &result);
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_millis() as i64);
+        self.store_extraction_result(relative_path, &content, language, modified, &result)?;
         Ok(result)
     }
 
@@ -266,93 +322,157 @@ impl<'db> ExtractionOrchestrator<'db> {
         &mut self,
         relative_path: &str,
         content: &str,
+        language: Language,
+        modified_at: i64,
         result: &ExtractionResult,
-    ) {
-        let _content_hash = hash_content(content);
-        let _ = (relative_path, result, &mut self.queries);
-        // 后续接入 QueryBuilder 写库时要保持“先清旧图，再事务性写入新文件记录、
-        // 节点、边和 unresolved references”的顺序，避免部分失败留下混合版本图。
+    ) -> Result<(), ExtractionError> {
+        if let Some(error) = result
+            .errors
+            .iter()
+            .find(|e| e.severity == ExtractionSeverity::Error)
+        {
+            return Err(error.clone());
+        }
+        let record = FileRecord {
+            path: relative_path.to_owned(),
+            content_hash: hash_content(content),
+            language,
+            size: content.len() as u64,
+            modified_at,
+            indexed_at: crate::db::migrations::current_time_millis(),
+            node_count: result.nodes.len() as u64,
+            errors: (!result.errors.is_empty()).then(|| result.errors.clone()),
+        };
+        self.queries
+            .get_mut()
+            .replace_extraction(&record, result)
+            .map_err(|err| {
+                extraction_error(
+                    err.to_string(),
+                    Some(relative_path.to_owned()),
+                    "database_error",
+                )
+            })
     }
 
-    pub async fn sync<F>(&mut self, mut on_progress: Option<F>) -> SyncResult
+    pub async fn sync<F>(&mut self, on_progress: Option<F>) -> SyncResult
     where
         F: FnMut(IndexProgress),
     {
         let start = Instant::now();
-        let changes = self.get_changed_files();
-        let mut changed_file_paths = Vec::new();
-        changed_file_paths.extend(changes.added.iter().cloned());
-        changed_file_paths.extend(changes.modified.iter().cloned());
-        changed_file_paths.extend(changes.deleted.iter().cloned());
+        self.try_sync(on_progress).await.unwrap_or_else(|err| {
+            crate::errors::log_error(&format!("Sync failed: {}", err.message), None);
+            SyncResult {
+                duration_ms: start.elapsed().as_millis() as u64,
+                ..Default::default()
+            }
+        })
+    }
 
-        emit_progress(
-            &mut on_progress,
-            IndexPhase::Parsing,
-            0,
-            changes.added.len() + changes.modified.len(),
-            None,
-        );
-
-        let mut nodes_updated = 0usize;
-        // 删除单独处理：增改文件可以重建节点，删除文件需要清理已存在的图行。
-        for file in changes.added.iter().chain(changes.modified.iter()) {
-            let result = self.index_file(file).await;
-            nodes_updated += result.nodes.len();
+    pub async fn try_sync<F>(
+        &mut self,
+        mut on_progress: Option<F>,
+    ) -> Result<SyncResult, ExtractionError>
+    where
+        F: FnMut(IndexProgress),
+    {
+        let start = Instant::now();
+        emit_progress(&mut on_progress, IndexPhase::Scanning, 0, 0, None);
+        let changes = self.try_get_changed_files()?;
+        let total = changes.added.len() + changes.modified.len();
+        let mut changed_file_paths = Vec::with_capacity(total + changes.deleted.len());
+        let mut nodes_updated = 0;
+        let frameworks = self.ensure_detected_frameworks();
+        emit_progress(&mut on_progress, IndexPhase::Parsing, 0, total, None);
+        for (i, file) in changes.added.iter().chain(&changes.modified).enumerate() {
+            nodes_updated += self.index_file_inner(file, &frameworks).await?.nodes.len();
+            changed_file_paths.push(file.clone());
+            emit_progress(
+                &mut on_progress,
+                IndexPhase::Parsing,
+                i + 1,
+                total,
+                Some(file.clone()),
+            );
         }
-
-        for removed in &changes.deleted {
-            let _ = (removed, &mut self.queries);
-            // 后续由 QueryBuilder 删除文件记录以及依赖它的节点/边。
+        let removed = changes.deleted.len();
+        emit_progress(&mut on_progress, IndexPhase::Storing, 0, removed, None);
+        for (i, file) in changes.deleted.iter().enumerate() {
+            self.queries.get_mut().delete_file(file).map_err(|err| {
+                extraction_error(err.to_string(), Some(file.clone()), "database_error")
+            })?;
+            changed_file_paths.push(file.clone());
+            emit_progress(
+                &mut on_progress,
+                IndexPhase::Storing,
+                i + 1,
+                removed,
+                Some(file.clone()),
+            );
         }
-
-        SyncResult {
+        Ok(SyncResult {
             files_checked: changed_file_paths.len(),
             files_added: changes.added.len(),
             files_modified: changes.modified.len(),
-            files_removed: changes.deleted.len(),
+            files_removed: removed,
             nodes_updated,
             duration_ms: start.elapsed().as_millis() as u64,
             changed_file_paths: Some(changed_file_paths),
-        }
+        })
+    }
+
+    fn source_files(
+        &self,
+        progress: &mut Option<&mut dyn FnMut(usize, String)>,
+    ) -> Result<Vec<String>, ExtractionError> {
+        try_scan_directory(&self.root_dir, progress)
+            .map_err(|err| extraction_error(err, None, "scan_error"))
     }
 
     pub fn get_changed_files(&self) -> GitChanges {
-        if let Some(git_changes) = get_git_changed_files(&self.root_dir) {
-            return git_changes;
-        }
+        self.try_get_changed_files().unwrap_or_else(|err| {
+            crate::errors::log_error(&format!("Change detection failed: {}", err.message), None);
+            GitChanges::default()
+        })
+    }
 
-        // 非 Git 项目只能用“当前扫描结果 vs 已入库文件哈希”判断变化；
-        // 这条路径比 Git 慢，但覆盖临时目录、测试夹具和未初始化仓库。
-        let current_files = scan_directory(&self.root_dir, None)
+    pub fn try_get_changed_files(&self) -> Result<GitChanges, ExtractionError> {
+        // Git controls visibility, not freshness. Committed edits, staged
+        // renames and unsaved buffers are all relative to the stored hashes.
+        let current = self.source_files(&mut None)?;
+        let mut tracked = self
+            .queries
+            .borrow_mut()
+            .get_all_files()
+            .map_err(|err| extraction_error(err.to_string(), None, "database_error"))?
             .into_iter()
-            .collect::<HashSet<_>>();
-        let tracked_files = tracked_files_placeholder(&self.queries);
-        let tracked_map = tracked_files
-            .iter()
-            .map(|file| (file.path.clone(), file.clone()))
+            .map(|f| (f.path, f.content_hash))
             .collect::<HashMap<_, _>>();
-
         let mut changes = GitChanges::default();
-        for tracked in &tracked_files {
-            if !current_files.contains(&tracked.path) {
-                changes.deleted.push(tracked.path.clone());
-            }
-        }
-        for file_path in current_files {
-            let full_path = self.root_dir.join(&file_path);
-            let Ok(content) = fs::read_to_string(full_path) else {
-                continue;
+        for path in current {
+            let full = self.root_dir.join(&path);
+            let file = match fs::File::open(&full) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(extraction_error(e.to_string(), Some(path), "file_error")),
             };
-            let content_hash = hash_content(&content);
-            match tracked_map.get(&file_path) {
-                None => changes.added.push(file_path),
-                Some(tracked) if tracked.content_hash != content_hash => {
-                    changes.modified.push(file_path)
-                }
-                _ => {}
+            if file.metadata().is_ok_and(|m| m.len() > MAX_FILE_SIZE) {
+                continue;
+            }
+            let content = match std::io::read_to_string(file) {
+                Ok(content) => content,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+                Err(e) => return Err(extraction_error(e.to_string(), Some(path), "file_error")),
+            };
+            match tracked.remove(&path) {
+                None => changes.added.push(path),
+                Some(hash) if hash != hash_content(&content) => changes.modified.push(path),
+                Some(_) => {}
             }
         }
-        changes
+        changes.deleted = tracked.into_keys().collect();
+        changes.deleted.sort_unstable();
+        Ok(changes)
     }
 }
 

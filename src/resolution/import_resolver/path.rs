@@ -5,13 +5,22 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::resolution::path_aliases::apply_aliases;
+use crate::resolution::path_aliases::{AliasMap, apply_aliases};
 use crate::resolution::types::ResolutionContext;
-use crate::resolution::workspace_packages::resolve_workspace_import;
+use crate::resolution::workspace_packages::{WorkspacePackages, resolve_workspace_import};
 use crate::types::Language;
 
 use super::common::{extension_resolution, normalize_path_buf, path_relative_to_project};
 use super::cpp::resolve_cpp_include_path;
+
+// Keep forward resolution and reverse invalidation of newly added files
+// in sync. A TS source can be imported using its emitted extension.
+pub(crate) const TS_OUTPUT_EXTENSIONS: &[(&str, &[&str])] = &[
+    (".js", &[".ts", ".tsx"]),
+    (".jsx", &[".tsx"]),
+    (".mjs", &[".mts"]),
+    (".cjs", &[".cts"]),
+];
 
 pub fn resolve_import_path(
     import_path: &str,
@@ -328,13 +337,35 @@ fn resolve_relative_import(
 
     let base = normalize_path_buf(from_dir.join(import_path));
     let relative_path = path_relative_to_project(&project_root, &base)?;
+    resolve_with_extensions(&relative_path, language, context)
+}
+
+fn resolve_with_extensions(
+    path: &str,
+    language: Language,
+    context: &mut dyn ResolutionContext,
+) -> Option<String> {
+    let extensions = extension_resolution(language);
+    if matches!(language, Language::TypeScript | Language::Tsx) {
+        // Node-style TS projects write the emitted JS extension in source.
+        for &(suffix, source_exts) in TS_OUTPUT_EXTENSIONS {
+            if let Some(stem) = path.strip_suffix(suffix) {
+                for ext in source_exts {
+                    let candidate = format!("{stem}{ext}");
+                    if context.file_exists(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
     for ext in extensions {
-        let candidate = format!("{relative_path}{ext}");
+        let candidate = format!("{path}{ext}");
         if context.file_exists(&candidate) {
             return Some(candidate);
         }
     }
-    context.file_exists(&relative_path).then_some(relative_path)
+    context.file_exists(path).then(|| path.to_owned())
 }
 
 fn resolve_aliased_import(
@@ -345,38 +376,31 @@ fn resolve_aliased_import(
 ) -> Option<String> {
     // 先使用项目配置 alias/workspace package，再尝试常见社区别名；最后允许
     // 已经是项目相对路径的 import 直接命中。
-    let extensions = extension_resolution(language);
-    fn try_with_ext(
-        base_path: &str,
-        extensions: &[&str],
-        context: &mut dyn ResolutionContext,
-    ) -> Option<String> {
-        for ext in extensions {
-            let candidate = format!("{base_path}{ext}");
-            if context.file_exists(&candidate) {
-                return Some(candidate);
-            }
-        }
-        context
-            .file_exists(base_path)
-            .then(|| base_path.to_string())
-    }
+    let bases = module_base_paths(
+        import_path,
+        project_root,
+        context.get_project_aliases().as_ref(),
+        context.get_workspace_packages().as_ref(),
+    );
+    bases
+        .into_iter()
+        .find_map(|base| resolve_with_extensions(&base, language, context))
+}
 
-    if let Some(alias_map) = context.get_project_aliases() {
-        for candidate in apply_aliases(import_path, &alias_map, project_root) {
-            if let Some(hit) = try_with_ext(&candidate, extensions, context) {
-                return Some(hit);
-            }
-        }
+/// Shared by the forward resolver and reverse lookup when a previously
+/// missing file appears. A higher priority replacement can supersede a hit.
+pub(crate) fn module_base_paths(
+    import_path: &str,
+    project_root: &str,
+    aliases: Option<&AliasMap>,
+    workspaces: Option<&WorkspacePackages>,
+) -> Vec<String> {
+    let mut paths = aliases
+        .map(|map| apply_aliases(import_path, map, project_root))
+        .unwrap_or_default();
+    if let Some(base) = workspaces.and_then(|ws| resolve_workspace_import(import_path, ws)) {
+        paths.push(base);
     }
-
-    if let Some(workspaces) = context.get_workspace_packages()
-        && let Some(base) = resolve_workspace_import(import_path, &workspaces)
-        && let Some(hit) = try_with_ext(&base, extensions, context)
-    {
-        return Some(hit);
-    }
-
     for (alias, replacement) in [
         ("@/", "src/"),
         ("~/", "src/"),
@@ -385,16 +409,10 @@ fn resolve_aliased_import(
         ("@app/", "app/"),
         ("app/", "app/"),
     ] {
-        if import_path.starts_with(alias)
-            && let Some(hit) = try_with_ext(
-                &import_path.replacen(alias, replacement, 1),
-                extensions,
-                context,
-            )
-        {
-            return Some(hit);
+        if let Some(tail) = import_path.strip_prefix(alias) {
+            paths.push(format!("{replacement}{tail}"));
         }
     }
-
-    try_with_ext(import_path, extensions, context)
+    paths.push(import_path.to_owned());
+    paths
 }

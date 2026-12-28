@@ -378,6 +378,29 @@ pub struct QueryBuilder<'db> {
 }
 
 impl<'db> QueryBuilder<'db> {
+    /// One atomic write, including inside an SDK-owned transaction. SQLite
+    /// resolves repeated savepoint names to the innermost active savepoint.
+    pub(crate) fn with_savepoint<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> SqliteResult<T>,
+    ) -> SqliteResult<T> {
+        self.db.exec("SAVEPOINT graph_write")?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let value = operation(self)?;
+            self.db.exec("RELEASE graph_write")?;
+            Ok(value)
+        }));
+        if !matches!(result, Ok(Ok(_))) {
+            // A failed outermost RELEASE can leave the transaction active.
+            let _ = self.db.exec("ROLLBACK TO graph_write; RELEASE graph_write");
+            self.clear_cache();
+        }
+        match result {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
     pub(crate) fn parallel_read_path(&self) -> Option<std::path::PathBuf> {
         self.db.parallel_read_path()
     }

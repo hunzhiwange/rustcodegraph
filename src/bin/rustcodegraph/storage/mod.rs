@@ -21,7 +21,8 @@ pub(crate) use source::{
     format_matches, is_test_file, normalize_index_path, read_node_source, read_numbered_file_range,
 };
 pub(crate) use sqlite::{
-    database_path, initialize_sqlite_database, is_sqlite_initialized, open_sqlite_database,
+    check_sqlite_initialized, database_path, initialize_sqlite_database, is_sqlite_initialized,
+    open_sqlite_database,
 };
 pub(crate) use stats::{
     format_mcp_status, read_last_indexed_at, read_sqlite_stats, unix_ms_to_iso,

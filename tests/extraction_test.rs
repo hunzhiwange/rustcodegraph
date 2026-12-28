@@ -9,6 +9,9 @@
 mod common;
 use common::*;
 
+#[path = "extraction_test/orchestrator_storage.rs"]
+mod orchestrator_storage;
+
 include!("extraction_test/inventory.rs");
 include!("extraction_test/rust_native_surface_checks.rs");
 include!("extraction_test/describe_0033_language_detection.rs");

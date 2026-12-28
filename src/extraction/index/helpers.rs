@@ -1,5 +1,4 @@
-use crate::db::queries::QueryBuilder;
-use crate::types::{ExtractionError, ExtractionSeverity, FileRecord};
+use crate::types::{ExtractionError, ExtractionSeverity};
 use sha2::{Digest, Sha256};
 
 /// 生成用于增量同步的稳定内容指纹；调用方只比较哈希，不需要保留整份源码。
@@ -45,9 +44,4 @@ pub(super) fn pattern_matches(pattern: &str, path: &str) -> bool {
     path == pattern
         || path.starts_with(&format!("{pattern}/"))
         || path.contains(&format!("/{pattern}/"))
-}
-
-pub(super) fn tracked_files_placeholder(_queries: &QueryBuilder<'_>) -> Vec<FileRecord> {
-    // 未来接入 QueryBuilder 的已跟踪文件查询；目前让非 Git 增量同步走“全新增”保守路径。
-    Vec::new()
 }

@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS files (
     language TEXT NOT NULL,
     size INTEGER NOT NULL,
     modified_at INTEGER NOT NULL,
+    modified_sub_ms INTEGER, -- nanosecond remainder, absent on pre-v6 file records
     indexed_at INTEGER NOT NULL,
     node_count INTEGER DEFAULT 0,
     errors TEXT -- JSON array
@@ -150,3 +151,25 @@ CREATE TABLE IF NOT EXISTS project_metadata (
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+
+-- Static links whose targets temporarily disappeared. They are never visible
+-- to graph queries. Replacing the caller invalidates the saved site.
+CREATE TABLE IF NOT EXISTS pending_incoming (
+    source TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    file_path TEXT NOT NULL,
+    language TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    signature TEXT,
+    visibility TEXT,
+    is_exported INTEGER,
+    fallback INTEGER NOT NULL,
+    edge_kind TEXT NOT NULL,
+    metadata TEXT,
+    line INTEGER,
+    col INTEGER,
+    provenance TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pending_incoming_file ON pending_incoming(file_path);
+CREATE INDEX IF NOT EXISTS idx_pending_incoming_source ON pending_incoming(source);

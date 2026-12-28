@@ -114,8 +114,7 @@ impl Drop for IndexProgressRenderer {
 
 fn detail(event: &IndexProgress, glyphs: Option<&Glyphs>) -> String {
     let mut text = event.step.clone().unwrap_or_default();
-    if event.total > 0 {
-        let percent = event.current.saturating_mul(100) / event.total;
+    if let Some(percent) = event.current.saturating_mul(100).checked_div(event.total) {
         if let Some(g) = glyphs {
             let filled = percent.min(100) * 8 / 100;
             text.push_str("  ");
@@ -209,9 +208,7 @@ fn run_with_graph<T>(
     progress.step("Opening database", "Loading project");
     let mut graph = CodeGraph::open_sync(project_root).map_err(|err| err.message().to_owned())?;
     let result = operation(&mut graph, &mut |event| progress.on_progress(&event));
-    if result.is_ok() {
-        progress.step("Finalizing index", "Closing database");
-    }
+    progress.step("Finalizing index", "Closing database");
     graph.close();
     if result.is_ok() {
         progress.finish();
@@ -226,7 +223,7 @@ pub(crate) fn run_cli_sync(
 ) -> Result<SyncResult, String> {
     run_with_graph(project_root, show_progress, |graph, report| match paths {
         Some(paths) => graph.sync_watch_batch_with_progress(paths, report),
-        None => Ok(graph.sync_with_progress(IndexOptions::default(), report)),
+        None => graph.try_sync_with_progress(IndexOptions::default(), report),
     })
 }
 

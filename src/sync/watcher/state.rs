@@ -5,18 +5,22 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::extraction::index::ScopeIgnore;
 
-use super::backend::WatchHandle;
+use super::backend::{WatchHandle, WatchStartError};
 use super::types::{
     DegradedCallback, FileSnapshot, PendingInfo, ScheduledSyncKind, SyncCompleteCallback,
     SyncErrorCallback, SyncFn,
 };
 
+pub(super) type WatchErrors = Arc<Mutex<Vec<(WatchStartError, Option<PathBuf>)>>>;
+
 /// 监听项目目录变化，并触发 debounce 后的增量同步。
 pub struct FileWatcher {
+    pub(super) watch_errors: WatchErrors,
     // OS watch 句柄：递归模式只有一个，Linux 逐目录模式按目录持有多个。
     pub(super) recursive_watcher: Option<Box<dyn WatchHandle>>,
     pub(super) dir_watchers: HashMap<PathBuf, Box<dyn WatchHandle>>,

@@ -229,7 +229,14 @@ fn registered_handler(
         .find(|n| field(n, "name").as_deref() == Some(name))?;
     handler(target, declaration.child_for_field_name("name")?, line)
 }
-pub(super) fn dispatch_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> {
+/// Property byte offsets claimed by Socket.IO, even when direction, scope or
+/// handler checks subsequently rule out an edge. Other buses can share a file.
+pub(super) type SocketSites = HashMap<String, HashSet<usize>>;
+
+pub(super) fn dispatch_edges(
+    ctx: &mut dyn ResolutionContext,
+    sites: &mut SocketSites,
+) -> Vec<Edge> {
     let project = std::path::PathBuf::from(ctx.get_project_root());
     let mut files = HashMap::new();
     let paths = ctx.get_all_files();
@@ -453,6 +460,12 @@ pub(super) fn dispatch_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> {
             let Some((side, start, end)) = data.receivers.get(&receiver.text()) else {
                 continue;
             };
+            if let Some(property) = callee.child_for_field_name("property") {
+                sites
+                    .entry(file.clone())
+                    .or_default()
+                    .insert(property.start_index);
+            }
             if call.start_index < *start || call.end_index > *end {
                 continue;
             }

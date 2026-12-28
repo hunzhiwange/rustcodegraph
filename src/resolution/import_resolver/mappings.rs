@@ -23,12 +23,17 @@ pub fn extract_import_mappings(
 ) -> Vec<ImportMapping> {
     // SFC/模板类语言复用 JS import 规则，因为脚本块已经在上游提取为同一份文本。
     match language {
-        Language::Arkts
-        | Language::TypeScript
-        | Language::JavaScript
-        | Language::Tsx
-        | Language::Jsx => extract_js_imports(content),
-        Language::Svelte | Language::Vue | Language::Astro => extract_js_imports(content),
+        Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => {
+            if !content.contains("import") && !content.contains("require") {
+                return Vec::new();
+            }
+            parse_script(content, language)
+                .map(|tree| script_imports(&tree, content))
+                .unwrap_or_default()
+        }
+        Language::Arkts | Language::Svelte | Language::Vue | Language::Astro => {
+            extract_js_imports(content)
+        }
         Language::Python => extract_python_imports(content),
         Language::Go => extract_go_imports(content),
         Language::Rust => extract_rust_imports(content),
@@ -54,6 +59,89 @@ fn mapping(
         is_namespace,
         resolved_path: None,
     }
+}
+
+// Resolve declarations from syntax, not import-shaped text in comments,
+// strings or examples. The binding guard and export lookup reuse this tree.
+pub(crate) fn parse_script(content: &str, language: Language) -> Option<tree_sitter::Tree> {
+    let grammar = match language {
+        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        Language::JavaScript | Language::Jsx => tree_sitter_javascript::LANGUAGE.into(),
+        _ => return None,
+    };
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&grammar).ok()?;
+    parser.parse(content, None)
+}
+
+pub(crate) fn script_imports(tree: &tree_sitter::Tree, content: &str) -> Vec<ImportMapping> {
+    let text = |n: tree_sitter::Node<'_>| {
+        content
+            .get(n.byte_range())
+            .unwrap_or_default()
+            .trim_matches(['\'', '"'])
+    };
+    let mut out = Vec::new();
+    let mut cursor = tree.walk();
+    for node in tree.root_node().named_children(&mut cursor) {
+        let mut children = node.walk();
+        if matches!(node.kind(), "variable_declaration" | "lexical_declaration") {
+            for decl in node.named_children(&mut children) {
+                let Some(value) = decl.child_by_field_name("value") else {
+                    continue;
+                };
+                if value.kind() == "call_expression"
+                    && value.child_by_field_name("function").map(text) == Some("require")
+                {
+                    out.extend(extract_js_imports(&format!("const {}", text(decl))));
+                }
+            }
+            continue;
+        }
+        if node.kind() != "import_statement" {
+            continue;
+        }
+        let Some(source) = node.child_by_field_name("source").map(text) else {
+            continue;
+        };
+        let Some(clause) = node
+            .named_children(&mut children)
+            .find(|n| n.kind() == "import_clause")
+        else {
+            continue;
+        };
+        let mut items = clause.walk();
+        for item in clause.named_children(&mut items) {
+            match item.kind() {
+                "identifier" => out.push(mapping(text(item), "default", source, true, false)),
+                "namespace_import" => {
+                    let mut ns = item.walk();
+                    if let Some(alias) = item
+                        .named_children(&mut ns)
+                        .find(|c| c.kind() == "identifier")
+                    {
+                        out.push(mapping(text(alias), "*", source, false, true));
+                    }
+                }
+                "named_imports" => {
+                    let mut names = item.walk();
+                    for spec in item
+                        .named_children(&mut names)
+                        .filter(|n| n.kind() == "import_specifier")
+                    {
+                        let Some(name) = spec.child_by_field_name("name").map(text) else {
+                            continue;
+                        };
+                        let local = spec.child_by_field_name("alias").map(text).unwrap_or(name);
+                        out.push(mapping(local, name, source, name == "default", false));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 fn extract_js_imports(content: &str) -> Vec<ImportMapping> {

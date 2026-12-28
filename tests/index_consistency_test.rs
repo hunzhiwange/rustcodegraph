@@ -1,0 +1,751 @@
+//! End-to-end checks against real project files and the persisted SQLite graph.
+use rustcodegraph::{CodeGraph, EdgeKind, NodeKind};
+use serde_json::json;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Project {
+    root: PathBuf,
+    cg: CodeGraph,
+}
+impl Project {
+    fn new(files: &[(&str, &str)]) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "rcg-consistency-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let cg = CodeGraph::init_sync(&root).unwrap();
+        let p = Self { root, cg };
+        for (path, source) in files {
+            p.write(path, source);
+        }
+        p
+    }
+    fn write(&self, path: &str, source: &str) {
+        let file = self.root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    }
+    fn index(&mut self) {
+        let result = self.cg.index_all(Default::default());
+        assert!(result.success, "{:?}", result.errors);
+    }
+    fn sync(&mut self) {
+        self.cg.try_sync(Default::default()).unwrap();
+    }
+    fn calls(&mut self, name: &str) -> Vec<String> {
+        let target = self
+            .cg
+            .get_nodes_by_name(name)
+            .into_iter()
+            .find(|n| n.kind == NodeKind::Function)
+            .unwrap();
+        let mut calls = self
+            .cg
+            .get_callees(&target.id, 1)
+            .into_iter()
+            .filter(|e| e.edge.kind == EdgeKind::Calls)
+            .map(|e| format!("{}#{}", e.node.file_path, e.node.name))
+            .collect::<Vec<_>>();
+        calls.sort();
+        calls
+    }
+}
+impl Drop for Project {
+    fn drop(&mut self) {
+        self.cg.close();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn explicit_import_beats_nearby_names_in_full_and_incremental_graphs() {
+    let mut p = Project::new(&[
+        ("app/local.ts", "export function perform() {}"),
+        ("other/lib.ts", "export function perform() {}"),
+        (
+            "app/entry.ts",
+            "import {perform} from '../other/lib'; export function startHere(){perform();}",
+        ),
+    ]);
+    p.index();
+    assert_eq!(p.calls("startHere"), ["other/lib.ts#perform"]);
+    assert_eq!(p.cg.get_file_dependencies("app/entry.ts"), ["other/lib.ts"]);
+    p.write(
+        "app/entry.ts",
+        "import {perform} from './local'; export function startHere(){perform();}",
+    );
+    p.sync();
+    assert_eq!(p.calls("startHere"), ["app/local.ts#perform"]);
+    p.index();
+    assert_eq!(p.calls("startHere"), ["app/local.ts#perform"]);
+}
+
+#[test]
+fn imported_bindings_respect_aliases_shadowing_and_missing_exports() {
+    let mut p = Project::new(&[
+        (
+            "a.ts",
+            "export function launch() {}\nexport function missing() {}",
+        ),
+        ("real.ts", "export function actual() {}"),
+        (
+            "main.ts",
+            r#"import {actual as launch, missing} from './real';
+export function invoke(){launch();}
+export function shadow(launch:()=>void){launch();}
+export function invalid(){missing();}"#,
+        ),
+    ]);
+    p.index();
+    assert_eq!(p.calls("invoke"), ["real.ts#actual"]);
+    assert!(p.calls("shadow").is_empty());
+    assert!(p.calls("invalid").is_empty());
+    assert!(p.cg.get_file_dependents("a.ts").is_empty());
+}
+
+#[test]
+fn default_and_namespace_reexports_reach_the_declared_implementation() {
+    let mut p = Project::new(&[
+        (
+            "lib.ts",
+            "export function unrelated() {}\nexport default function actual() {}",
+        ),
+        ("barrel.ts", "export {default as action} from './lib';"),
+        (
+            "main.ts",
+            "import launch from './lib';\nimport * as api from './barrel';\nexport function direct(){launch();}\nexport function indirect(){api.action();}",
+        ),
+    ]);
+    p.index();
+    assert_eq!(p.calls("direct"), ["lib.ts#actual"]);
+    assert_eq!(p.calls("indirect"), ["lib.ts#actual"]);
+}
+
+#[test]
+fn retargeting_a_barrel_rebinds_unchanged_callers() {
+    let mut p = Project::new(&[
+        ("one.ts", "export function first() {}"),
+        ("two.ts", "export function second() {}"),
+        ("barrel.ts", "export {first as action} from './one';"),
+        (
+            "main.ts",
+            "import {action} from './barrel'; export function invoke(){action();}",
+        ),
+    ]);
+    p.index();
+    assert_eq!(p.calls("invoke"), ["one.ts#first"]);
+    p.write("barrel.ts", "export {second as action} from './two';");
+    p.sync();
+    assert_eq!(p.calls("invoke"), ["two.ts#second"]);
+    p.index();
+    assert_eq!(p.calls("invoke"), ["two.ts#second"]);
+}
+
+#[test]
+fn explicit_index_files_updates_only_the_requested_paths() {
+    let mut p = Project::new(&[
+        ("a.ts", "export function first() {}"),
+        ("b.ts", "export function second() {}"),
+    ]);
+    let result = p.cg.index_files(&["./a.ts".into(), "a.ts".into()]);
+    assert!(result.success);
+    assert_eq!(result.files_indexed, 1);
+    assert!(p.cg.get_file("b.ts").is_none());
+    p.index();
+    p.write("a.ts", "export function replaceFirst() {}");
+    p.write("b.ts", "export function replaceSecond() {}");
+    let result =
+        p.cg.index_files(&[p.root.join("a.ts").to_string_lossy().into_owned()]);
+    assert!(result.success);
+    assert_eq!(result.files_indexed, 1);
+    assert_eq!(p.cg.get_nodes_by_name("replaceFirst").len(), 1);
+    assert_eq!(p.cg.get_nodes_by_name("second").len(), 1);
+    assert!(p.cg.get_nodes_by_name("replaceSecond").is_empty());
+    assert_eq!(p.cg.index_files(&[]).files_indexed, 0);
+    assert_eq!(p.cg.get_nodes_by_name("second").len(), 1);
+    fs::remove_file(p.root.join("a.ts")).unwrap();
+    assert!(p.cg.index_files(&["a.ts".into()]).success);
+    assert!(p.cg.get_file("a.ts").is_none());
+}
+
+#[test]
+fn missing_module_and_nested_forwarding_recover_across_sync_and_reopen() {
+    let mut p = Project::new(&[
+        ("src/leaf.ts", "export function handleOrder(){return 1;}"),
+        ("src/mid.ts", "export * from './leaf';"),
+        ("src/api.ts", "export {handleOrder as submit} from './mid';"),
+        (
+            "app.ts",
+            "import {submit} from './src/api'; export function processOrder(){submit();}",
+        ),
+    ]);
+    p.index();
+    assert_eq!(p.calls("processOrder"), ["src/leaf.ts#handleOrder"]);
+    fs::remove_file(p.root.join("src/leaf.ts")).unwrap();
+    p.sync();
+    assert!(p.calls("processOrder").is_empty());
+    p.cg.close();
+    p.cg = CodeGraph::open_sync(&p.root).unwrap();
+    p.write("src/leaf.ts", "export function handleOrder(){return 2;}");
+    let mut steps = Vec::new();
+    p.cg.try_sync_with_progress(Default::default(), |e| steps.push(e))
+        .unwrap();
+    assert_eq!(p.calls("processOrder"), ["src/leaf.ts#handleOrder"]);
+    for step in ["Checking new module paths", "Resolving module importers"] {
+        assert!(
+            steps
+                .iter()
+                .any(|e| e.step.as_deref() == Some(step) && e.total > 0 && e.current == e.total),
+            "{step} missing"
+        );
+    }
+    p.write("src/mid.ts", "export * from './other';");
+    p.write("src/other.ts", "export function handleOrder(){return 3;}");
+    p.sync();
+    assert_eq!(p.calls("processOrder"), ["src/other.ts#handleOrder"]);
+    assert!(p.cg.get_file_dependents("src/leaf.ts").is_empty());
+}
+
+#[test]
+fn import_syntax_ignores_examples_and_distinguishes_default_from_named_exports() {
+    let mut p = Project::new(&[
+        ("decoy.ts", "export function launch() {}"),
+        (
+            "impl.ts",
+            "export default function primary() {}\nexport function processOrder() {}",
+        ),
+        (
+            "entry.ts",
+            r#"// import {launch} from './decoy';
+const example = "import {launch} from './decoy'";
+import { /* public alias */ processOrder as launch, default as defaultHandler, primary as wrong } from './impl';
+export function invoke(){launch();}
+export function runDefault(){defaultHandler();}
+export function invalid(){wrong();}
+export function viaParameter(processOrder:()=>void){processOrder();}"#,
+        ),
+    ]);
+    p.index();
+    assert_eq!(p.calls("invoke"), ["impl.ts#processOrder"]);
+    assert_eq!(p.calls("runDefault"), ["impl.ts#primary"]);
+    assert!(p.calls("invalid").is_empty());
+    assert!(p.calls("viaParameter").is_empty());
+}
+
+#[test]
+fn emitted_js_paths_rebind_when_typescript_sources_appear() {
+    let mut p = Project::new(&[(
+        "entry.ts",
+        "import {serve as launch} from './core.js'; export function mainEntry(){launch();}",
+    )]);
+    p.index();
+    assert!(p.calls("mainEntry").is_empty());
+    p.write("core.ts", "export function serve() {}");
+    p.sync();
+    assert_eq!(p.calls("mainEntry"), ["core.ts#serve"]);
+    p.index();
+    assert_eq!(p.calls("mainEntry"), ["core.ts#serve"]);
+}
+
+#[test]
+fn javascript_function_can_have_both_a_default_and_a_named_export() {
+    let mut p = Project::new(&[
+        (
+            "service.js",
+            "export const launch = () => 1;\nexport default launch;",
+        ),
+        (
+            "main.js",
+            "import execute, { launch as run } from './service.js';\nexport function byName(){run();}\nexport function byDefault(){execute();}",
+        ),
+    ]);
+    p.index();
+    assert_eq!(p.calls("byName"), ["service.js#launch"]);
+    assert_eq!(p.calls("byDefault"), ["service.js#launch"]);
+}
+
+fn event_project() -> Project {
+    Project::new(&[
+        (
+            "src/emitter.ts",
+            "export class Emitter {\n  bus: any;\n  ping() {\n    this.bus.emit('ping');\n  }\n}\n",
+        ),
+        (
+            "src/handler.ts",
+            "export function onPing() { return 'pong'; }\n",
+        ),
+        (
+            "src/registration.ts",
+            "import { onPing } from './handler';\nexport function register(bus: any) {\n  bus.on('ping', onPing);\n}\n",
+        ),
+    ])
+}
+
+fn graph_db(p: &Project) -> rusqlite::Connection {
+    rusqlite::Connection::open(p.root.join(".rustcodegraph/rustcodegraph.db")).unwrap()
+}
+
+fn event_sites(db: &rusqlite::Connection) -> Vec<String> {
+    db.prepare(
+        "SELECT json_extract(e.metadata,'$.registeredAt') FROM edges e
+        JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target
+        WHERE s.name='ping' AND t.name='onPing' AND e.kind='calls'
+          AND json_extract(e.metadata,'$.synthesizedBy')='event-emitter'",
+    )
+    .unwrap()
+    .query_map([], |r| r.get(0))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+#[test]
+fn removing_an_event_registration_invalidates_unchanged_endpoints() {
+    let mut p = event_project();
+    p.index();
+    let db = graph_db(&p);
+    assert_eq!(event_sites(&db).len(), 1);
+    fs::remove_file(p.root.join("src/registration.ts")).unwrap();
+    p.sync();
+    assert!(event_sites(&db).is_empty());
+    p.index();
+    assert!(event_sites(&db).is_empty());
+}
+
+#[test]
+fn inline_dispatch_uses_the_real_emitter_and_registration_lines() {
+    let mut p = event_project();
+    p.write(
+        "src/emitter.ts",
+        "export function ping(bus:any) { bus.emit('ping'); }\r\nexport function unrelated() {}\r\n",
+    );
+    p.index();
+    let db = graph_db(&p);
+    assert_eq!(event_sites(&db), ["src/registration.ts:3"]);
+    assert!(p.calls("unrelated").is_empty());
+}
+
+#[test]
+fn failed_dispatch_replacement_rolls_back_and_retries_on_a_clean_scan() {
+    let mut p = event_project();
+    p.index();
+    let db = graph_db(&p);
+    let before = event_sites(&db);
+    assert_eq!(before.len(), 1);
+    db.execute_batch("CREATE TRIGGER fail_dispatch BEFORE INSERT ON edges
+         WHEN NEW.provenance='heuristic' AND json_extract(NEW.metadata,'$.synthesizedBy')='event-emitter'
+         BEGIN SELECT RAISE(ABORT, 'dispatch failed'); END;").unwrap();
+    p.write(
+        "src/registration.ts",
+        "import { onPing } from './handler';\nbus.on('ping', onPing);\n",
+    );
+    let err = p.cg.try_sync(Default::default()).unwrap_err();
+    assert!(err.contains("dispatch failed"), "{err}");
+    assert_eq!(event_sites(&db), before);
+    db.execute_batch("DROP TRIGGER fail_dispatch").unwrap();
+    p.cg.close();
+    p.cg = CodeGraph::open_sync(&p.root).unwrap();
+    p.sync();
+    assert_eq!(event_sites(&db), ["src/registration.ts:2"]);
+    let mut synthesis = false;
+    p.cg.try_sync_with_progress(Default::default(), |e| {
+        synthesis |= e.phase == "Synthesizing graph"
+    })
+    .unwrap();
+    assert!(!synthesis);
+}
+
+#[test]
+fn finalization_failure_survives_an_empty_queue_and_reports_recovery() {
+    let mut p = event_project();
+    let db = graph_db(&p);
+    db.execute_batch(
+        "CREATE TRIGGER fail_watermark BEFORE INSERT ON project_metadata
+        WHEN NEW.key='deduplicated_edge_id' BEGIN SELECT RAISE(ABORT, 'watermark failed'); END;",
+    )
+    .unwrap();
+    let mut steps = Vec::new();
+    let result =
+        p.cg.index_all_with_progress(Default::default(), |e| steps.extend(e.step));
+    assert!(!result.success && format!("{:?}", result.errors).contains("watermark failed"));
+    assert!(steps.iter().any(|s| s == "Recording pending graph work"));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM unresolved_refs", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER fail_watermark").unwrap();
+    steps.clear();
+    p.cg.try_sync_with_progress(Default::default(), |e| steps.extend(e.step))
+        .unwrap();
+    assert!(steps.iter().any(|s| s == "Completing graph update"));
+    assert_eq!(event_sites(&db).len(), 1);
+}
+
+#[test]
+fn failed_second_pass_keeps_only_deferred_sites_for_retry() {
+    let mut p = Project::new(&[
+        (
+            "base.ts",
+            "export class FormBase { handleSubmit(): void {} }",
+        ),
+        (
+            "main.ts",
+            "import {FormBase} from './base';\nexport class LoginForm extends FormBase { wire(): void {} }",
+        ),
+    ]);
+    p.index();
+    let db = graph_db(&p);
+    // Simulate a queued batch on disk. The first pass can finish its ordinary
+    // reference, while this.handleSubmit needs the persisted extends edge.
+    db.execute_batch("
+        INSERT INTO unresolved_refs(from_node_id,reference_name,reference_kind,line,col,file_path,language)
+        SELECT id,'this.handleSubmit','function_ref',2,25,'main.ts','typescript' FROM nodes WHERE name='wire';
+        INSERT INTO unresolved_refs(from_node_id,reference_name,reference_kind,line,col,file_path,language)
+        SELECT id,'missing','calls',2,35,'main.ts','typescript' FROM nodes WHERE name='wire';
+        CREATE TRIGGER fail_inherited BEFORE INSERT ON edges WHEN json_extract(NEW.metadata,'$.fnRef')=1
+        BEGIN SELECT RAISE(ABORT, 'inherited failed'); END;
+    ").unwrap();
+    let err = p.cg.try_sync(Default::default()).unwrap_err();
+    assert!(err.contains("inherited failed"), "{err}");
+    assert_eq!(
+        db.query_row(
+            "SELECT group_concat(reference_name) FROM unresolved_refs",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "this.handleSubmit"
+    );
+    db.execute_batch("DROP TRIGGER fail_inherited").unwrap();
+    p.cg.close();
+    p.cg = CodeGraph::open_sync(&p.root).unwrap();
+    p.sync();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM unresolved_refs", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(db.query_row("SELECT count(*) FROM edges e JOIN nodes s ON e.source=s.id JOIN nodes t ON e.target=t.id
+        WHERE s.name='wire' AND t.name='handleSubmit' AND json_extract(e.metadata,'$.fnRef')=1",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+}
+
+#[test]
+fn finishing_an_older_generation_cannot_acknowledge_a_newer_sync() {
+    let mut p = event_project();
+    let db = graph_db(&p);
+    let mut replaced = false;
+    let result = p.cg.index_all_with_progress(Default::default(), |e|{
+        if e.step.as_deref()==Some("Deduplicating stored edges"){
+            // A second connection commits after synthesis, before cleanup.
+            replaced = db.execute("UPDATE project_metadata SET value='newer' WHERE key='pending_graph_finalization'", []).unwrap()==1;
+        }
+    });
+    assert!(result.success && replaced);
+    let pending = || {
+        db.query_row("SELECT count(*) FROM project_metadata WHERE key='pending_graph_finalization' AND value='newer'",[],|r|r.get::<_,i64>(0)).unwrap()
+    };
+    assert_eq!(pending(), 1);
+    p.sync();
+    assert_eq!(pending(), 0);
+}
+
+#[test]
+fn a_legacy_queue_still_retries_when_only_dispatch_failed() {
+    let mut p = event_project();
+    p.index();
+    let db = graph_db(&p);
+    db.execute_batch("DELETE FROM edges WHERE json_extract(metadata,'$.synthesizedBy')='event-emitter';
+        INSERT INTO unresolved_refs(from_node_id, reference_name,reference_kind,line,col,file_path,language)
+        SELECT id,'missing','calls',4,4,'src/emitter.ts','typescript' FROM nodes WHERE name='ping';
+        CREATE TRIGGER fail_write BEFORE INSERT ON edges WHEN NEW.provenance='heuristic'
+        BEGIN SELECT RAISE(ABORT, 'write failed'); END;").unwrap();
+    assert!(p.cg.try_sync(Default::default()).is_err());
+    db.execute_batch("DROP TRIGGER fail_write").unwrap();
+    p.sync();
+    assert_eq!(event_sites(&db).len(), 1);
+}
+
+#[test]
+fn removing_a_callback_subscription_clears_its_dispatch_link() {
+    let mut p = Project::new(&[
+        (
+            "src/dispatcher.ts",
+            "export class Scene {\n listeners = new Set<Function>();\n onChange(fn:Function){ this.listeners.add(fn); }\n notify(){ this.listeners.forEach(f=>f()); }\n}",
+        ),
+        ("src/handler.ts", "export function redraw() { return 1; }"),
+        (
+            "src/wire.ts",
+            "import {Scene} from './dispatcher';\nimport {redraw} from './handler';\nexport function wire(scene:Scene) {\n scene.onChange(redraw);\n}",
+        ),
+    ]);
+    p.index();
+    let db = graph_db(&p);
+    let count = || {
+        db.query_row(
+            "SELECT count(*) FROM edges WHERE json_extract(metadata,'$.synthesizedBy')='callback'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count(), 1);
+    fs::remove_file(p.root.join("src/wire.ts")).unwrap();
+    p.sync();
+    assert_eq!(count(), 0);
+}
+
+#[test]
+fn socket_calls_do_not_cross_into_local_event_handlers_in_the_same_file() {
+    let mut p = Project::new(&[(
+        "client.ts",
+        r#"import { io } from 'socket.io-client';
+const socket = io();
+function handlePing() {}
+bus.on('ping', handlePing);
+export function sendRemote() { socket.emit('ping'); }
+export function sendLocal() { bus.emit('ping'); }
+export function example() { /* bus.emit('ping') */ return "bus.emit('ping')"; }
+"#,
+    )]);
+    p.index();
+    assert_eq!(p.calls("sendLocal"), ["client.ts#handlePing"]);
+    assert!(p.calls("sendRemote").is_empty());
+    assert!(p.calls("example").is_empty());
+}
+
+#[test]
+fn event_scanning_does_not_reserve_the_writer_and_reports_saved_edges() {
+    let mut p = event_project();
+    let db = graph_db(&p);
+    db.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let mut checked = false;
+    let mut saved = Vec::new();
+    let result =
+        p.cg.index_all_with_progress(Default::default(), |e| match e.step.as_deref() {
+            Some("Event emitters") => {
+                db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+                checked = true;
+            }
+            Some("Saving dynamic edges") => saved.push((e.current, e.total)),
+            _ => {}
+        });
+    assert!(result.success && checked);
+    assert_eq!(saved, [(0, 1), (1, 1)]);
+}
+
+fn ts_paths(dir: &str) -> String {
+    json!({"compilerOptions":{"paths":{"@lib/*":[format!("{dir}/*")]}}}).to_string()
+}
+
+#[test]
+fn module_config_changes_retarget_an_unchanged_barrel_and_callers() {
+    let mut p = Project::new(&[
+        ("tsconfig.json", &ts_paths("first")),
+        ("first/order.ts", "export function runOrder() {}"),
+        ("second/order.ts", "export function runOrder() {}"),
+        ("barrel.ts", "export {runOrder} from '@lib/order';"),
+        ("api.ts", "export {runOrder} from './barrel';"),
+        (
+            "main.ts",
+            "import {runOrder} from './api'; export function submit(){runOrder();}",
+        ),
+        ("unrelated.ts", "export function other() {}"),
+    ]);
+    let mut steps = Vec::new();
+    assert!(
+        p.cg.index_all_with_progress(Default::default(), |e| steps.extend(e.step))
+            .success
+    );
+    assert_eq!(p.calls("submit"), ["first/order.ts#runOrder"]);
+    p.write("tsconfig.json", &ts_paths("second"));
+    p.cg.close();
+    p.cg = CodeGraph::open_sync(&p.root).unwrap();
+    let result =
+        p.cg.try_sync_with_progress(Default::default(), |e| steps.extend(e.step))
+            .unwrap();
+    assert_eq!(p.calls("submit"), ["second/order.ts#runOrder"]);
+    assert!(
+        !result
+            .changed_file_paths
+            .unwrap_or_default()
+            .iter()
+            .any(|path| path == "unrelated.ts")
+    );
+    for step in [
+        "Checking module configuration",
+        "Finding affected imports",
+        "Saving module configuration",
+    ] {
+        assert!(steps.iter().any(|s| s == step), "{step}");
+    }
+    p.write(
+        "tsconfig.json",
+        &format!("// whitespace only\n{}", ts_paths("second")),
+    );
+    assert_eq!(p.cg.try_sync(Default::default()).unwrap().nodes_updated, 0);
+    fs::remove_file(p.root.join("tsconfig.json")).unwrap();
+    p.sync();
+    assert!(p.calls("submit").is_empty());
+    p.write("jsconfig.json", &ts_paths("first"));
+    p.sync();
+    assert_eq!(p.calls("submit"), ["first/order.ts#runOrder"]);
+}
+
+#[test]
+fn module_config_new_targets_and_emitted_extensions_are_resolved() {
+    let mut p = Project::new(&[
+        ("tsconfig.json", &ts_paths("shared")),
+        (
+            "main.ts",
+            "import {startJob} from '@lib/job.js'; export function execute(){startJob();}",
+        ),
+        ("decoy.ts", "export function startJob() {}"),
+    ]);
+    p.index();
+    assert!(p.calls("execute").is_empty());
+    p.write("shared/job.ts", "export function startJob() {}");
+    p.sync();
+    assert_eq!(p.calls("execute"), ["shared/job.ts#startJob"]);
+    p.index();
+    assert_eq!(p.calls("execute"), ["shared/job.ts#startJob"]);
+    p.write("shared/job.ts", "export function replacement() {}");
+    p.sync();
+    assert!(p.calls("execute").is_empty());
+    p.write("shared/job.ts", "export function startJob() {return 123;}");
+    p.sync();
+    assert_eq!(p.calls("execute"), ["shared/job.ts#startJob"]);
+}
+
+#[test]
+fn module_config_workspace_package_move_rebinds_without_source_edits() {
+    let mut p = Project::new(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("packages/a/package.json", r#"{"name":"@pkg/order"}"#),
+        ("packages/b/package.json", r#"{"name":"@pkg/spare"}"#),
+        ("packages/a/index.ts", "export function runOrder() {}"),
+        ("packages/b/index.ts", "export function runOrder() {}"),
+        (
+            "app.ts",
+            "import {runOrder} from '@pkg/order'; export function submit(){runOrder();}",
+        ),
+    ]);
+    p.index();
+    assert_eq!(p.calls("submit"), ["packages/a/index.ts#runOrder"]);
+    p.write("packages/a/package.json", r#"{"name":"@pkg/spare"}"#);
+    p.write("packages/b/package.json", r#"{"name":"@pkg/order"}"#);
+    p.sync();
+    assert_eq!(p.calls("submit"), ["packages/b/index.ts#runOrder"]);
+}
+
+#[test]
+fn module_config_wildcard_prefix_and_suffix_cannot_overlap() {
+    use rustcodegraph::resolution::path_aliases::{apply_aliases, load_project_aliases};
+    let p = Project::new(&[(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"ab*bc":["wrong/*"],"a*":["right/*"]}}}"#,
+    )]);
+    let map = load_project_aliases(&p.root).unwrap();
+    assert_eq!(
+        apply_aliases("abc", &map, p.root.to_str().unwrap()),
+        ["right/bc"]
+    );
+}
+
+#[test]
+fn failed_source_read_does_not_replace_a_working_index() {
+    let mut p = Project::new(&[("app.ts", "export function retained(){}")]);
+    p.index();
+    let path = p.root.join("app.ts");
+    let mut replaced = false;
+    let result = p.cg.index_all_with_progress(Default::default(), |event| {
+        if !replaced && event.phase == "Parsing code" && event.current == 0 {
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            replaced = true;
+        }
+    });
+    assert!(replaced);
+    assert!(!result.success, "{result:?}");
+    assert_eq!(p.cg.get_nodes_by_name("retained").len(), 1);
+}
+
+#[test]
+fn failed_module_config_update_is_retried_without_another_edit() {
+    let mut p = Project::new(&[
+        ("tsconfig.json", &ts_paths("v1")),
+        ("v1/order.ts", "export function runOrder() {}"),
+        ("v2/order.ts", "export function runOrder() {}"),
+        (
+            "main.ts",
+            "import {runOrder} from '@lib/order'; export function submit(){runOrder();}",
+        ),
+    ]);
+    p.index();
+    let db = graph_db(&p);
+    db.execute_batch("CREATE TRIGGER fail_main BEFORE INSERT ON files WHEN NEW.path='main.ts' BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+    p.write("tsconfig.json", &ts_paths("v2"));
+    assert!(p.cg.try_sync(Default::default()).is_err());
+    assert_eq!(p.calls("submit"), ["v1/order.ts#runOrder"]);
+    db.execute_batch("DROP TRIGGER fail_main").unwrap();
+    p.sync();
+    assert_eq!(p.calls("submit"), ["v2/order.ts#runOrder"]);
+}
+
+#[test]
+fn sync_recovers_empty_external_fts_and_preserves_untouched_nodes() {
+    let mut p = Project::new(&[
+        ("a.ts", "export function original(){}"),
+        ("b.ts", "export function retained(){}"),
+    ]);
+    p.index();
+    let db = graph_db(&p);
+    db.execute_batch("INSERT INTO nodes_fts(nodes_fts) VALUES('delete-all')")
+        .unwrap();
+    p.write("a.ts", "export function replacement(){return true;}");
+    let mut steps = Vec::new();
+    p.cg.try_sync_with_progress(Default::default(), |e| steps.extend(e.step))
+        .unwrap();
+    assert!(steps.iter().any(|s| s == "Rebuilding search index"));
+    db.execute_batch("INSERT INTO nodes_fts(nodes_fts,rank) VALUES('integrity-check',1)")
+        .unwrap();
+    for name in ["retained", "replacement"] {
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM nodes_fts WHERE name MATCH ?",
+                [name],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_subtree_does_not_delete_its_graph() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut p = Project::new(&[("child/entry.ts", "export function keepDuringError(){}")]);
+    p.index();
+    let dir = p.root.join("child");
+    let saved = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = fs::read_dir(&dir).is_err();
+    let sync = p.cg.try_sync(Default::default());
+    let full = p.cg.index_all(Default::default());
+    fs::set_permissions(&dir, saved).unwrap();
+    // Root in a container can still list the directory.
+    if denied {
+        assert!(sync.is_err());
+        assert!(!full.success);
+    }
+    assert_eq!(p.cg.get_nodes_by_name("keepDuringError").len(), 1);
+}

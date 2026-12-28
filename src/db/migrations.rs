@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::sqlite_adapter::{SqliteDatabase, SqliteError, SqliteParams, SqliteResult, SqliteValue};
 
 /// Current schema version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// Migration definition.
 #[derive(Clone, Copy)]
@@ -70,6 +70,33 @@ fn migration_v5(db: &mut dyn SqliteDatabase) -> SqliteResult<()> {
     )
 }
 
+fn migration_v6(db: &mut dyn SqliteDatabase) -> SqliteResult<()> {
+    // New schemas already contain the column. Reuse the idempotent DDL for
+    // the pending incoming table and its indexes on upgraded databases.
+    let has_precision = db
+        .prepare("SELECT 1 FROM pragma_table_info('files') WHERE name = 'modified_sub_ms'")?
+        .get(SqliteParams::none())?
+        .is_some();
+    if !has_precision {
+        db.exec("ALTER TABLE files ADD COLUMN modified_sub_ms INTEGER")?;
+    }
+    // Creating an external-content FTS table does not index existing rows.
+    // If a trigger was missing, writes before this upgrade may also be absent.
+    let search_complete = db
+        .prepare(
+            "SELECT 1 WHERE (SELECT count(*) FROM sqlite_master
+             WHERE (type='table' AND name='nodes_fts')
+                OR (type='trigger' AND name IN ('nodes_ai','nodes_au','nodes_ad'))) = 4",
+        )?
+        .get(SqliteParams::none())?
+        .is_some();
+    db.exec(include_str!("schema.sql"))?;
+    if !search_complete {
+        db.exec("INSERT INTO nodes_fts(nodes_fts) VALUES ('rebuild')")?;
+    }
+    Ok(())
+}
+
 /// All migrations in order.
 ///
 /// Version 1 is the initial schema handled by `schema.sql`.
@@ -95,25 +122,35 @@ pub fn migrations() -> Vec<Migration> {
             description: "Add nodes.return_type - normalized return/result type for receiver-type inference (C++ singletons/factories, #645)",
             up: migration_v5,
         },
+        Migration {
+            version: 6,
+            description: "Preserve sub-millisecond file times and pending incoming links",
+            up: migration_v6,
+        },
     ]
 }
 
 /// Get the current schema version from the database.
 pub fn get_current_version(db: &mut dyn SqliteDatabase) -> SqliteResult<i64> {
-    // 老数据库可能还没有 schema_versions 表；把这种情况视为 v0，
-    // 由调用方决定是否先套用初始 schema，而不是把初始化路径当成硬错误。
-    let mut stmt = match db.prepare("SELECT MAX(version) as version FROM schema_versions") {
-        Ok(stmt) => stmt,
-        Err(_) => return Ok(0),
-    };
-    let row = match stmt.get(SqliteParams::none()) {
-        Ok(row) => row,
-        Err(_) => return Ok(0),
-    };
-    Ok(row
-        .and_then(|mut row| row.remove("version"))
-        .and_then(|value| value.as_i64())
-        .unwrap_or(0))
+    // Only an absent ledger or an empty ledger means version zero. A
+    // locked database or malformed history must not trigger legacy DDL.
+    if db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_versions'")?
+        .get(SqliteParams::none())?
+        .is_none()
+    {
+        return Ok(0);
+    }
+    let row = db
+        .prepare("SELECT MAX(version) AS version FROM schema_versions")?
+        .get(SqliteParams::none())?;
+    match row.as_ref().and_then(|r| r.get("version")) {
+        None | Some(SqliteValue::Null) => Ok(0),
+        Some(value) => value
+            .as_i64()
+            .filter(|v| *v >= 0)
+            .ok_or_else(|| SqliteError::new("Invalid database schema version")),
+    }
 }
 
 fn record_migration(
@@ -149,6 +186,11 @@ pub fn run_migrations(db: &mut dyn SqliteDatabase, from_version: i64) -> SqliteR
         // 每个迁移和它的历史记录同事务提交，避免“结构已变但版本未记录”
         // 这类半升级状态让下次启动重复执行危险 DDL。
         db.transaction(&mut |tx| {
+            // A concurrent opener may have upgraded the database while this
+            // connection waited for the write lock.
+            if get_current_version(tx)? >= migration.version {
+                return Ok(());
+            }
             (migration.up)(tx)?;
             record_migration(tx, migration.version, migration.description)
         })?;

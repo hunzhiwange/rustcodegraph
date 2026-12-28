@@ -48,7 +48,7 @@ pub(super) fn rn_event_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge> {
             continue;
         };
         let nodes = ctx.get_nodes_in_file(&file);
-        let line_of = |idx: usize| super::common::prefix_line_count(&content, idx) + 1;
+        let line_of = |idx: usize| super::common::line_offset(&content, idx) + 1;
         if native {
             for cap in NATIVE_SEND_RE.captures_iter(&content) {
                 if let Some(dispatcher) = enclosing_fn(&nodes, line_of(cap.get(0).unwrap().start()))

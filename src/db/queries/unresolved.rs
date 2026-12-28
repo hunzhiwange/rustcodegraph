@@ -56,12 +56,7 @@ impl<'db> QueryBuilder<'db> {
         if refs.is_empty() {
             return Ok(());
         }
-        // 保持逐条写入是为了复用单条路径的 enum/JSON 归一化；批量调用方
-        // 通常已经在外层事务里，所以这里不额外包事务。
-        for reference in refs {
-            self.insert_unresolved_ref(reference)?;
-        }
-        Ok(())
+        self.with_savepoint(|q| refs.iter().try_for_each(|r| q.insert_unresolved_ref(r)))
     }
 
     pub fn delete_unresolved_by_node(&mut self, node_id: &str) -> SqliteResult<()> {
@@ -144,19 +139,12 @@ impl<'db> QueryBuilder<'db> {
         if file_paths.is_empty() {
             return Ok(Vec::new());
         }
-        let mut rows = Vec::new();
-        for chunk in file_paths.chunks(SQLITE_PARAM_CHUNK_SIZE) {
-            // 增量同步按文件集合重解析 unresolved refs；分块避免大变更集
-            // 撞上 SQLite 参数数量限制。
-            let sql = format!(
-                "SELECT * FROM unresolved_refs WHERE file_path IN ({})",
-                placeholders(chunk.len())
-            );
-            let mut stmt = self.db.prepare(&sql)?;
-            rows.extend(stmt.all(SqliteParams::positional(
-                chunk.iter().cloned().map(SqliteValue::from).collect(),
-            ))?);
-        }
+        // A single set also avoids returning a site twice when duplicate paths
+        // would have landed in different parameter chunks.
+        let mut stmt = self.db.prepare(
+            "SELECT * FROM unresolved_refs WHERE file_path IN (SELECT value FROM json_each(?))",
+        )?;
+        let rows = stmt.all(positional(vec![json_text(&file_paths, "file_paths")?]))?;
         map_rows(rows, row_to_unresolved_reference)
     }
 
@@ -170,18 +158,13 @@ impl<'db> QueryBuilder<'db> {
         }
         // 这里按 from_node_id 批量删除“该节点所有已尝试引用”，用于粗粒度
         // 解析成功路径；精确删除见 delete_specific_resolved_references。
-        let sql = format!(
-            "DELETE FROM unresolved_refs WHERE from_node_id IN ({})",
-            placeholders(from_node_ids.len())
-        );
-        let mut stmt = self.db.prepare(&sql)?;
-        stmt.run(SqliteParams::positional(
-            from_node_ids
-                .iter()
-                .cloned()
-                .map(SqliteValue::from)
-                .collect(),
-        ))?;
+        let mut stmt = self.db.prepare(
+            "DELETE FROM unresolved_refs WHERE from_node_id IN (SELECT value FROM json_each(?))",
+        )?;
+        stmt.run(positional(vec![json_text(
+            &from_node_ids,
+            "from_node_ids",
+        )?]))?;
         Ok(())
     }
 
@@ -194,27 +177,64 @@ impl<'db> QueryBuilder<'db> {
         }
         // 有些 resolver 只确认同一节点的部分引用，必须按三元组删除，
         // 保留未解析的同名/不同 kind 引用给后续策略继续尝试。
-        self.db
-            .transaction(&mut |tx| delete_reference_keys(tx, refs))
+        self.with_savepoint(|q| delete_reference_keys(q.db, refs))
     }
 
-    /// Commit graph edges and acknowledge the corresponding queue entries together.
+    // Names and kinds can repeat across batches, even within one caller.
+    // Acknowledge only the primary keys read by this batch.
     pub(crate) fn persist_resolution_batch(
+        &mut self,
+        edges: &[Edge],
+        ids: &[i64],
+    ) -> SqliteResult<()> {
+        self.persist_and_acknowledge(edges, |db| {
+            for chunk in ids.chunks(SQLITE_PARAM_CHUNK_SIZE) {
+                let sql = format!(
+                    "DELETE FROM unresolved_refs WHERE id IN ({})",
+                    placeholders(chunk.len())
+                );
+                db.prepare(&sql)?.run(SqliteParams::positional(
+                    chunk.iter().copied().map(SqliteValue::from).collect(),
+                ))?;
+            }
+            Ok(())
+        })
+    }
+
+    // The non-batched SDK API accepts references without database IDs. Match
+    // each resolved site by its location as well as its caller and name.
+    pub(crate) fn persist_resolved_sites(
         &mut self,
         edges: &[Edge],
         refs: &[ResolvedReferenceKey],
     ) -> SqliteResult<()> {
-        // A savepoint also works when a library caller owns an outer transaction.
-        self.db.exec("SAVEPOINT resolution_batch")?;
-        let result = self
-            .insert_edges(edges)
-            .and_then(|_| delete_reference_keys(self.db, refs))
-            .and_then(|_| self.db.exec("RELEASE resolution_batch"));
-        if result.is_err() {
-            self.db
-                .exec("ROLLBACK TO resolution_batch; RELEASE resolution_batch")?;
-        }
-        result
+        self.persist_and_acknowledge(edges, |db| {
+            let mut stmt = db.prepare(
+                "DELETE FROM unresolved_refs WHERE from_node_id = ? AND reference_name = ?
+                 AND reference_kind = ? AND line = ? AND col = ?",
+            )?;
+            for (key, edge) in refs.iter().zip(edges) {
+                stmt.run(SqliteParams::positional(vec![
+                    SqliteValue::from(key.from_node_id.clone()),
+                    SqliteValue::from(key.reference_name.clone()),
+                    SqliteValue::from(key.reference_kind.clone()),
+                    SqliteValue::from(edge.line),
+                    SqliteValue::from(edge.column),
+                ]))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn persist_and_acknowledge(
+        &mut self,
+        edges: &[Edge],
+        acknowledge: impl FnOnce(&mut dyn SqliteDatabase) -> SqliteResult<()>,
+    ) -> SqliteResult<()> {
+        self.with_savepoint(|q| {
+            q.insert_edges_in_transaction(edges)?;
+            acknowledge(q.db)
+        })
     }
 }
 

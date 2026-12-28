@@ -22,7 +22,7 @@ impl<'db> QueryBuilder<'db> {
             ),
             (
                 "metadata",
-                json_text_option(edge.metadata.as_ref(), "metadata")?,
+                json_text_option(edge.ordered_metadata().as_ref(), "metadata")?,
             ),
             ("line", SqliteValue::from(edge.line)),
             ("col", SqliteValue::from(edge.column)),
@@ -41,6 +41,11 @@ impl<'db> QueryBuilder<'db> {
 
     /// Insert multiple edges in a transaction, skipping dangling endpoints.
     pub fn insert_edges(&mut self, edges: &[Edge]) -> SqliteResult<()> {
+        self.with_savepoint(|q| q.insert_edges_in_transaction(edges))
+    }
+
+    /// Caller owns the savepoint spanning these writes and any related cleanup.
+    pub(crate) fn insert_edges_in_transaction(&mut self, edges: &[Edge]) -> SqliteResult<()> {
         if edges.is_empty() {
             return Ok(());
         }
@@ -62,33 +67,19 @@ impl<'db> QueryBuilder<'db> {
         Ok(())
     }
 
-    /// Rebuild HTTP wiring globally: a removed mount can invalidate an edge
-    /// whose source and target files were both unchanged.
-    pub(crate) fn delete_http_dispatch_edges(&mut self) -> SqliteResult<()> {
-        let mut stmt = self.db.prepare("DELETE FROM edges WHERE provenance = 'heuristic' AND json_extract(metadata, '$.synthesizedBy') = 'http-client'")?;
-        stmt.run(SqliteParams::positional(vec![]))?;
-        Ok(())
-    }
-
-    /// Queue registration changes can invalidate edges between unchanged files.
-    pub(crate) fn delete_queue_dispatch_edges(&mut self) -> SqliteResult<()> {
-        let mut stmt = self.db.prepare("DELETE FROM edges WHERE provenance = 'heuristic' AND json_extract(metadata, '$.synthesizedBy') = 'queue-job'")?;
-        stmt.run(SqliteParams::positional(vec![]))?;
-        Ok(())
-    }
-
-    /// A listener registration can change without touching the sender or handler.
-    pub(crate) fn delete_socket_dispatch_edges(&mut self) -> SqliteResult<()> {
-        let mut stmt = self.db.prepare("DELETE FROM edges WHERE provenance = 'heuristic' AND json_extract(metadata, '$.synthesizedBy') = 'event-bus' AND json_extract(metadata, '$.channel') = 'socket'")?;
-        stmt.run(SqliteParams::positional(vec![]))?;
-        Ok(())
-    }
-
-    /// Registration changes can invalidate IPC links between unchanged files.
-    pub(crate) fn delete_tauri_dispatch_edges(&mut self) -> SqliteResult<()> {
-        let mut stmt = self.db.prepare("DELETE FROM edges WHERE provenance = 'heuristic' AND json_extract(metadata, '$.synthesizedBy') IN ('tauri-command', 'tauri-event')")?;
-        stmt.run(SqliteParams::positional(vec![]))?;
-        Ok(())
+    /// Registration files can change independently of both endpoints. Only
+    /// clear the wiring rebuilt by these passes, never explicit calls.
+    pub(crate) fn delete_registration_edges(&mut self) -> SqliteResult<()> {
+        self.db.exec(
+            "DELETE FROM edges WHERE provenance = 'heuristic' AND json_valid(metadata) AND (
+                json_extract(metadata, '$.synthesizedBy') IN (
+                    'http-client', 'queue-job', 'tauri-command', 'tauri-event',
+                    'pinia-store', 'vuex-dispatch', 'laravel-event', 'event-emitter',
+                    'callback', 'rn-event-channel', 'gin-middleware-chain'
+                ) OR (json_extract(metadata, '$.synthesizedBy') = 'event-bus'
+                      AND json_extract(metadata, '$.channel') = 'socket')
+            )",
+        )
     }
 
     pub fn delete_edges_by_source(&mut self, source_id: &str) -> SqliteResult<()> {
@@ -109,7 +100,8 @@ impl<'db> QueryBuilder<'db> {
     ) -> SqliteResult<Vec<Edge>> {
         // 常见无过滤路径使用缓存语句；带 kind/provenance 的路径需要动态
         // IN 列表，所以单独 prepare。
-        if kinds.as_ref().map(|k| !k.is_empty()).unwrap_or(false) || provenance.is_some() {
+        let kinds = kinds.filter(|kinds| !kinds.is_empty());
+        if kinds.is_some() || provenance.is_some() {
             let mut sql = "SELECT * FROM edges WHERE source = ?".to_string();
             let mut params = vec![SqliteValue::from(source_id)];
             if let Some(kinds) = &kinds {
@@ -183,7 +175,7 @@ impl<'db> QueryBuilder<'db> {
             SqliteValue::from(ids_json.clone()),
             SqliteValue::from(ids_json),
         ];
-        if let Some(kinds) = &kinds {
+        if let Some(kinds) = kinds.filter(|kinds| !kinds.is_empty()) {
             sql.push_str(&format!(" AND kind IN ({})", placeholders(kinds.len())));
             params.extend(
                 kinds

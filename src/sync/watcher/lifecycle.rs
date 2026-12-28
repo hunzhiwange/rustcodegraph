@@ -52,6 +52,7 @@ impl FileWatcher {
             resolve_min_sync_interval_ms(options.min_sync_interval_ms, debounce_ms);
         let max_debounce_ms = resolve_max_debounce_ms(options.max_debounce_ms, debounce_ms);
         Self {
+            watch_errors: Default::default(),
             recursive_watcher: None,
             dir_watchers: HashMap::new(),
             dir_cap_warned: false,
@@ -134,6 +135,10 @@ impl FileWatcher {
         if self.degraded_reason.is_some() {
             return false;
         }
+        if !self.is_active() {
+            self.stop();
+            return false;
+        }
 
         self.pending_files.clear();
         // ready 放在 watch 安装完成之后，避免测试或 MCP catch-up gate 抢在事件过滤
@@ -163,6 +168,8 @@ impl FileWatcher {
     /// 停止文件监听并清理所有运行态队列。
     pub fn stop(&mut self) {
         self.stopped = true;
+        // A late callback from a closed backend cannot affect a later start.
+        self.watch_errors = Default::default();
         self.scheduled_at = None;
         self.scheduled_delay_ms = None;
         self.scheduled_kind = None;

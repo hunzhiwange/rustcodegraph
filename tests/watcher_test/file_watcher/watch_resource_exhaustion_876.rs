@@ -1,6 +1,20 @@
 use crate::common::*;
 
 #[test]
+fn per_directory_start_fails_if_the_root_handle_was_not_created() {
+    let _guard = TestGuard::new();
+    __set_supports_recursive_watch_for_tests(Some(false));
+    __set_fs_watch_for_tests(Some(Arc::new(|_| {
+        Err(WatchStartError::other("root unavailable"))
+    })));
+    let project = TempProject::empty("codegraph-root-failure");
+    let mut watcher = FileWatcher::new(project.path(), || Ok(ok(0, 0)), Default::default());
+    assert!(!watcher.start());
+    assert!(!watcher.is_active());
+    assert!(watcher.wait_until_ready(0).is_err());
+}
+
+#[test]
 fn fails_to_start_and_degrades_when_fs_watch_setup_exhausts_watch_resources() {
     let _guard = TestGuard::new();
     let project = TempProject::empty("codegraph-exhaust");
@@ -90,6 +104,9 @@ fn degrades_exactly_once_when_the_live_watcher_emits_emfile_at_runtime() {
         .expect("watch error handler should be installed");
     handler(WatchStartError::resource_exhaustion("too many open files"));
     handler(WatchStartError::resource_exhaustion("too many open files"));
+    // The backend only enqueues errors. The owner closes the handle on tick.
+    assert_eq!(closed.load(Ordering::SeqCst), 0);
+    watcher.tick();
 
     assert!(!watcher.is_active());
     assert!(watcher.is_degraded());

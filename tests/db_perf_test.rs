@@ -2,7 +2,7 @@
 //!
 //! Regression tests for:
 //! 1. Batch `get_nodes_by_ids` collapses graph-traversal N+1 reads.
-//! 2. `insert_node` invalidates the LRU cache so INSERT OR REPLACE does not
+//! 2. `insert_node` invalidates the LRU cache so an upsert does not
 //!    serve a stale cached row on next `get_node_by_id`.
 //! 3. `run_maintenance` runs best-effort PRAGMAs without throwing.
 //! 4. `insert_edges` validates endpoints from the DB, not stale node cache.
@@ -377,4 +377,201 @@ mod run_maintenance {
             .expect("database should close before maintenance");
         db.run_maintenance();
     }
+}
+
+fn pending(from: &str) -> rustcodegraph::types::UnresolvedReference {
+    rustcodegraph::types::UnresolvedReference {
+        from_node_id: from.into(),
+        reference_name: "target".into(),
+        reference_kind: rustcodegraph::types::ReferenceKind::Calls,
+        line: 1,
+        column: 0,
+        file_path: Some("a.ts".into()),
+        candidates: None,
+        language: Some(Language::TypeScript),
+    }
+}
+
+#[test]
+fn upserting_a_node_preserves_links_pending_work_and_search_index() {
+    let (_dir, mut db, path) = setup("upsert-links");
+    let mut q = QueryBuilder::new(db.get_db());
+    q.insert_nodes(&[
+        make_node("caller"),
+        make_node("oldname"),
+        make_node("target"),
+    ])
+    .unwrap();
+    q.insert_edges(&[
+        edge("caller", "oldname", EdgeKind::Calls),
+        edge("oldname", "target", EdgeKind::Calls),
+    ])
+    .unwrap();
+    q.insert_unresolved_ref(&pending("oldname")).unwrap();
+    q.insert_node(&make_node_named("oldname", "newname"))
+        .unwrap();
+    assert_eq!(q.get_incoming_edges("oldname", None).unwrap().len(), 1);
+    assert_eq!(
+        q.get_outgoing_edges("oldname", None, None).unwrap().len(),
+        1
+    );
+    assert_eq!(q.get_unresolved_references_count().unwrap(), 1);
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.execute_batch("INSERT INTO nodes_fts(nodes_fts,rank) VALUES('integrity-check',1)")
+        .unwrap();
+    for (name, count) in [("oldname", 0), ("newname", 1)] {
+        assert_eq!(
+            raw.query_row(
+                "SELECT count(*) FROM nodes_fts WHERE name MATCH ?",
+                [name],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            count
+        );
+    }
+}
+
+#[test]
+fn failed_batches_are_atomic_even_if_the_outer_transaction_continues() {
+    let (_dir, mut db, _) = setup("atomic-batches");
+    db.get_db()
+        .exec(
+            "
+        CREATE TRIGGER fail_node BEFORE INSERT ON nodes WHEN NEW.id='bad'
+        BEGIN SELECT RAISE(ABORT, 'bad node'); END;
+        CREATE TRIGGER fail_edge BEFORE INSERT ON edges WHEN NEW.source='b'
+        BEGIN SELECT RAISE(ABORT, 'bad edge'); END;
+        CREATE TRIGGER fail_ref BEFORE INSERT ON unresolved_refs WHEN NEW.from_node_id='b'
+        BEGIN SELECT RAISE(ABORT, 'bad ref'); END;
+    ",
+        )
+        .unwrap();
+    db.transaction(|tx| {
+        let mut q = QueryBuilder::new(tx);
+        q.insert_nodes(&[make_node("a"), make_node("b")])?;
+        assert!(
+            q.insert_nodes(&[make_node_named("a", "changed"), make_node("bad")])
+                .is_err()
+        );
+        assert_eq!(q.get_node_by_id("a")?.unwrap().name, "a");
+        assert!(
+            q.insert_edges(&[
+                edge("a", "b", EdgeKind::Calls),
+                edge("b", "a", EdgeKind::Calls)
+            ])
+            .is_err()
+        );
+        assert!(q.get_outgoing_edges("a", None, None)?.is_empty());
+        assert!(
+            q.insert_unresolved_refs_batch(&[pending("a"), pending("b")])
+                .is_err()
+        );
+        assert_eq!(q.get_unresolved_references_count()?, 0);
+        q.insert_unresolved_ref(&pending("a"))
+    })
+    .unwrap();
+    assert_eq!(
+        QueryBuilder::new(db.get_db())
+            .get_unresolved_references_count()
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn failed_file_deletion_keeps_its_graph_and_cached_nodes() {
+    let (_dir, mut db, _) = setup("atomic-delete");
+    db.get_db().exec("
+        INSERT INTO files(path,content_hash,language,size,modified_at,indexed_at) VALUES('a.ts','x','typescript',0,0,0);
+        CREATE TRIGGER fail_file BEFORE DELETE ON files BEGIN SELECT RAISE(ABORT, 'busy'); END;
+    ").unwrap();
+    let mut q = QueryBuilder::new(db.get_db());
+    q.insert_nodes(&[make_node("a"), make_node("b")]).unwrap();
+    q.insert_edge(&edge("a", "b", EdgeKind::Calls)).unwrap();
+    assert!(q.get_node_by_id("a").unwrap().is_some());
+    assert!(q.delete_file("a.ts").is_err());
+    assert!(q.get_node_by_id("a").unwrap().is_some());
+    assert_eq!(q.get_outgoing_edges("a", None, None).unwrap().len(), 1);
+}
+
+#[test]
+fn large_reference_sets_do_not_duplicate_or_exceed_sql_parameter_limits() {
+    let (_dir, mut db, _) = setup("large-refs");
+    let mut q = QueryBuilder::new(db.get_db());
+    q.insert_nodes(&[make_node("a"), make_node("b")]).unwrap();
+    q.insert_unresolved_refs_batch(&[pending("a"), pending("b")])
+        .unwrap();
+    assert_eq!(
+        q.get_unresolved_references_by_files(&vec!["a.ts".into(); 501])
+            .unwrap()
+            .len(),
+        2
+    );
+    let mut ids = (0..33000).map(|i| i.to_string()).collect::<Vec<_>>();
+    ids.push("a".into());
+    q.delete_resolved_references(&ids).unwrap();
+    assert_eq!(q.get_unresolved_references_count().unwrap(), 1);
+}
+
+#[test]
+fn empty_kind_filters_preserve_provenance_and_subgraph_results() {
+    let (_dir, mut db, _) = setup("empty-kinds");
+    let mut q = QueryBuilder::new(db.get_db());
+    q.insert_nodes(&[make_node("a"), make_node("b")]).unwrap();
+    let mut call = edge("a", "b", EdgeKind::Calls);
+    call.provenance = Some(rustcodegraph::types::EdgeProvenance::Heuristic);
+    q.insert_edges(&[call, edge("a", "b", EdgeKind::References)])
+        .unwrap();
+    assert_eq!(
+        q.get_outgoing_edges("a", Some(vec![]), Some("heuristic"))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        q.find_edges_between_nodes(&["a".into(), "b".into()], Some(vec![]))
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn migration_backfills_an_absent_search_index() {
+    let (_dir, mut db, path) = setup("rcg-fts-migration");
+    QueryBuilder::new(db.get_db())
+        .insert_node(&make_node("beforeUpgrade"))
+        .unwrap();
+    db.close().unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "DROP TABLE nodes_fts; DELETE FROM schema_versions WHERE version>5;
+        INSERT OR IGNORE INTO schema_versions(version,applied_at) VALUES(5,0);",
+    )
+    .unwrap();
+    let mut upgraded = DatabaseConnection::open(&path).unwrap();
+    assert_eq!(
+        raw.query_row(
+            "SELECT count(*) FROM nodes_fts WHERE name MATCH 'beforeUpgrade'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    raw.execute_batch("INSERT INTO nodes_fts(nodes_fts,rank) VALUES('integrity-check',1)")
+        .unwrap();
+    QueryBuilder::new(upgraded.get_db())
+        .delete_node("beforeUpgrade")
+        .unwrap();
+}
+
+#[test]
+fn unreadable_migration_history_is_not_an_empty_database() {
+    let (_dir, mut db, _) = setup("rcg-schema-history");
+    db.get_db()
+        .exec("ALTER TABLE schema_versions RENAME COLUMN version TO wrong_name")
+        .unwrap();
+    assert!(rustcodegraph::db::migrations::get_current_version(db.get_db()).is_err());
 }

@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 
 use crate::db::queries::QueryBuilder;
+use crate::db::sqlite_adapter::SqliteResult;
 
 use super::types::ResolutionContext;
 
@@ -57,34 +58,45 @@ pub fn synthesize_callback_edges(
     queries: &mut QueryBuilder,
     ctx: &mut dyn ResolutionContext,
 ) -> usize {
-    synthesize_callback_edges_with_progress(queries, ctx, |_, _, _| {})
+    synthesize_callback_edges_with_progress(queries, ctx, |_, _, _| {}).unwrap_or_else(|err| {
+        crate::errors::log_error(&format!("Dynamic dispatch failed: {err}"), None);
+        0
+    })
 }
 
 pub(crate) fn synthesize_callback_edges_with_progress(
     queries: &mut QueryBuilder,
     ctx: &mut dyn ResolutionContext,
+    report: impl FnMut(&str, usize, usize),
+) -> SqliteResult<usize> {
+    queries.with_savepoint(|q| rebuild_dispatch(q, ctx, report))
+}
+
+fn rebuild_dispatch(
+    queries: &mut QueryBuilder,
+    ctx: &mut dyn ResolutionContext,
     mut report: impl FnMut(&str, usize, usize),
-) -> usize {
+) -> SqliteResult<usize> {
     let _line_cache_scope = common::LineCacheScope;
     report("Normalizing routes", 0, 0);
     // Framework post-extract hooks are not run by the native pipeline. Finalize
     // HTTP registration names here, after all files and routes are available.
     let normalized_routes = http_tier::normalize_routes(ctx);
     for route in &normalized_routes {
-        let _ = queries.update_node(route);
+        queries.update_node(route)?;
     }
     // 这两类 Go 边是结构修补：抽取器可能因为 receiver/type 分文件而漏 contains，
     // 或缺少显式 implements。它们先写入 DB，供后续启发式 pass 复用。
     report("Go methods", 0, 0);
     let go_method_contains = go_cross_file_method_contains_edges(queries);
     if !go_method_contains.is_empty() {
-        let _ = queries.insert_edges(&go_method_contains);
+        queries.insert_edges(&go_method_contains)?;
     }
 
     report("Go implementations", 0, 0);
     let go_impl = go_implements_edges(queries, ctx);
     if !go_impl.is_empty() {
-        let _ = queries.insert_edges(&go_impl);
+        queries.insert_edges(&go_impl)?;
     }
 
     let mut all = Vec::new();
@@ -103,16 +115,18 @@ pub(crate) fn synthesize_callback_edges_with_progress(
         }};
     }
     let mut callable_files = Vec::new();
+    let mut socket_sites = socket_tier::SocketSites::new();
     run_passes! {
         "ArkTS state" => all.extend(arkts::state_build_edges(queries, ctx)),
         "Erlang behaviours" => all.extend(erlang::behaviour_edges(queries, ctx)),
         "Terraform state" => all.extend(terraform::terraform_remote_state_edges(ctx)),
         "Field callbacks" => {
-            callable_files.extend(queries.get_callable_file_paths().unwrap_or_default());
+            callable_files.extend(queries.get_callable_file_paths()?);
             all.extend(field_channel_edges(queries, ctx, &callable_files));
         },
         "Closures" => all.extend(closure_collection_edges(queries, ctx, &callable_files)),
-        "Event emitters" => all.extend(event_emitter_edges(ctx)),
+        "Sockets" => all.extend(socket_tier::dispatch_edges(ctx, &mut socket_sites)),
+        "Event emitters" => all.extend(event_emitter_edges(ctx, &socket_sites)),
         "Redux thunks" => all.extend(redux::redux_thunk_edges(ctx)),
         "RTK Query" => all.extend(redux::rtk_query_edges(ctx)),
         "Vue stores" => all.extend(vue_store::vue_store_edges(ctx)),
@@ -121,22 +135,9 @@ pub(crate) fn synthesize_callback_edges_with_progress(
         "MediatR" => all.extend(mediatr::dispatch_edges(ctx)),
         "Spring events" => all.extend(spring_event::dispatch_edges(ctx)),
         "Laravel events" => all.extend(laravel_event::dispatch_edges(ctx)),
-        "HTTP routes" => {
-            let _ = queries.delete_http_dispatch_edges();
-            all.extend(http_tier::dispatch_edges(ctx, &normalized_routes));
-        },
-        "Message queues" => {
-            let _ = queries.delete_queue_dispatch_edges();
-            all.extend(queue_tier::dispatch_edges(ctx));
-        },
-        "Sockets" => {
-            let _ = queries.delete_socket_dispatch_edges();
-            all.extend(socket_tier::dispatch_edges(ctx));
-        },
-        "Tauri commands" => {
-            let _ = queries.delete_tauri_dispatch_edges();
-            all.extend(tauri::command_edges(ctx));
-        },
+        "HTTP routes" => all.extend(http_tier::dispatch_edges(ctx, &normalized_routes)),
+        "Message queues" => all.extend(queue_tier::dispatch_edges(ctx)),
+        "Tauri commands" => all.extend(tauri::command_edges(ctx)),
         "Tauri events" => all.extend(tauri::event_edges(ctx)),
         "React render" => all.extend(react_render_edges(queries, ctx)),
         "JSX children" => all.extend(react_jsx_child_edges(ctx)),
@@ -171,10 +172,21 @@ pub(crate) fn synthesize_callback_edges_with_progress(
             merged.push(edge);
         }
     }
-    if !merged.is_empty() {
+    if total > 0 {
         report("Merging dynamic edges", total, total);
-        report("Saving dynamic edges", 0, 0);
-        let _ = queries.insert_edges(&merged);
     }
-    merged.len() + go_impl.len() + go_method_contains.len()
+    // Defer acquiring the SQLite writer until replacement is ready. On
+    // projects without structural repairs the scan above stays read-only.
+    report("Clearing old registrations", 0, 0);
+    queries.delete_registration_edges()?;
+    if !merged.is_empty() {
+        report("Saving dynamic edges", 0, merged.len());
+        let mut saved = 0;
+        for batch in merged.chunks(512) {
+            queries.insert_edges_in_transaction(batch)?;
+            saved += batch.len();
+            report("Saving dynamic edges", saved, merged.len());
+        }
+    }
+    Ok(merged.len() + go_impl.len() + go_method_contains.len())
 }

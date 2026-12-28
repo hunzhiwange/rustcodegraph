@@ -385,15 +385,18 @@ impl SqliteDatabase for RusqliteDatabase {
         // 使用 IMMEDIATE 锁尽早拿到写锁，降低索引写入中途才发现锁冲突的概率。
         // 闭包失败时尽力回滚，保留原始错误给调用方。
         self.exec("BEGIN IMMEDIATE TRANSACTION")?;
-        match f(self) {
-            Ok(()) => {
-                self.exec("COMMIT")?;
-                Ok(())
-            }
-            Err(error) => {
-                let _ = self.exec("ROLLBACK");
-                Err(error)
-            }
+        // A failed COMMIT (e.g. a deferred constraint) can leave SQLite in
+        // the transaction. Release it on both errors and callback unwinds.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f(self)?;
+            self.exec("COMMIT")
+        }));
+        if !matches!(result, Ok(Ok(()))) {
+            let _ = self.exec("ROLLBACK");
+        }
+        match result {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
         }
     }
 

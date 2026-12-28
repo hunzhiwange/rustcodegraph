@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+### Fixes
+
+- Sync and watch now reconnect JavaScript and TypeScript callers when path aliases or workspace package names change.
+- TypeScript aliases now resolve imports written with emitted JavaScript extensions, and overlapping wildcard patterns no longer interrupt indexing.
+- The asynchronous Rust extraction API now saves files and symbols together and detects changes since the last index, including committed Git renames.
+- A failed file read or incomplete directory scan now leaves the previous project index intact.
+- Upgrading an older database restores missing search entries, and indexing can recover from an out-of-sync full-text index.
+- Indexing now reports failed graph writes, and the next sync retries unfinished work even when no files have changed.
+- Removing an event listener now clears obsolete calls between unchanged files, and inline events point to the correct function and line.
+- Updating a symbol through the Rust SDK preserves its links and search entries, and failed batch writes or file deletions roll back together.
+- Large reference lists and empty edge filters now return consistent results in the Rust SDK.
+- JavaScript and TypeScript call queries follow explicit imports, aliases and default exports without mixing in unrelated same-named functions or examples in comments and strings.
+- Incremental sync now follows changes through re-export chains and reconnects relative imports when a missing module appears.
+- TypeScript imports written with an emitted JavaScript extension now resolve to the source file.
+- Selecting files through the Rust SDK now leaves unrelated files untouched.
+- Project commands now honor `-p` and `--path` so you can run them from another project without changing its index.
+- `rustcodegraph init` now leaves a locked or unreadable database intact and reports the problem.
+- Rust applications can initialize an index from any working directory without a local copy of the RustCodeGraph source.
+- Failed commits and interrupted transactions release the database so subsequent writes can proceed.
+- If Git fails to list project files, indexing and syncing stop with an error and preserve the existing index.
+- Rebuilding unchanged code no longer produces duplicate relationships just because the order of their details varied.
+- Editing a function body or moving its declaration within a file now preserves calls and imports from unchanged files when the declaration can be matched unambiguously.
+- Restoring a temporarily deleted file reconnects its matching declarations to unchanged callers, even after restarting RustCodeGraph.
+- Adding optional parameters to a uniquely named TypeScript function no longer drops its existing callers during sync.
+- Repeated calls from the same function are processed even when they span multiple indexing batches.
+- Sync detects equal-length edits saved within the same millisecond on filesystems with precise timestamps.
+- Saving a file during parsing no longer causes later syncs to overlook the edit.
+- Source files with invalid UTF-8 no longer prevent other changes from syncing.
+- `rustcodegraph sync` reports failed index and reference queue writes, and a later sync can finish pending references even without another edit.
+- `rustcodegraph watch` picks up changes to Git ignore and submodule rules even when filesystem notifications are delayed.
+- File watching reports startup failures, releases its resources when a project is dropped, and can restart after a backend failure.
+- Syncing a few files in an outdated index keeps the rebuild reminder visible.
 
 ## [2.9.10] - 2026-12-15
 

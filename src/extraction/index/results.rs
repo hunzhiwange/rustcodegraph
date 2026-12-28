@@ -30,7 +30,7 @@ pub struct IndexResult {
 }
 
 /// 增量同步的汇总结果，专门暴露变更文件列表给 watcher/CLI 做后续展示。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SyncResult {
     pub files_checked: usize,
     pub files_added: usize,

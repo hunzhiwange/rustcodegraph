@@ -1,9 +1,10 @@
 //! Batch-owned conservative lexical binding guards for JS/TS.
 use super::{ReferenceResolver, ResolutionContext, UnresolvedRef};
+use crate::resolution::import_resolver::{parse_script, script_exports, script_imports};
 use crate::types::{Language, ReferenceKind};
 #[derive(Default)]
 pub(super) struct Bindings {
-    pub source: String,
+    pub line_starts: Vec<usize>,
     pub sites: Vec<(String, usize, usize, bool)>,
 }
 fn names(n: tree_sitter::Node<'_>, source: &[u8], out: &mut Vec<String>) {
@@ -131,6 +132,37 @@ impl ReferenceResolver<'_> {
     pub fn js_binding_analysis_count(&self) -> usize {
         self.js_analysis_count
     }
+    // A file can be queried first through a call, an import, or an export.
+    // Populate all three caches from one parse, retaining only data, not ASTs.
+    pub(super) fn analyze_script(&mut self, file: &str, language: Language) {
+        let Some(source) = self.read_file(file) else {
+            return;
+        };
+        let Some(tree) = parse_script(&source, language) else {
+            return;
+        };
+        self.import_mapping_cache
+            .set(file.to_owned(), script_imports(&tree, &source).into());
+        self.re_export_cache
+            .set(file.to_owned(), script_exports(&tree, &source));
+        let mut sites = Vec::new();
+        walk(
+            tree.root_node(),
+            source.as_bytes(),
+            (0, source.len()),
+            &mut sites,
+        );
+        if self.js_bindings.len() >= 64 {
+            self.js_bindings.clear();
+        }
+        self.js_analysis_count += 1;
+        let line_starts = std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        self.js_bindings
+            .insert(file.to_owned(), Bindings { line_starts, sites });
+    }
+
     pub fn js_local_binding_blocks(&mut self, r: &UnresolvedRef) -> bool {
         if !matches!(
             r.language,
@@ -141,46 +173,15 @@ impl ReferenceResolver<'_> {
         ) {
             return false;
         }
-        let key = format!("{:?}:{}", r.language, r.file_path);
-        if !self.js_bindings.contains_key(&key) {
-            let Some(source) = self.read_file(&r.file_path) else {
-                return false;
-            };
-            let lang = match r.language {
-                Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-                Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-                _ => tree_sitter_javascript::LANGUAGE.into(),
-            };
-            let mut parser = tree_sitter::Parser::new();
-            if parser.set_language(&lang).is_err() {
-                return false;
-            }
-            let Some(tree) = parser.parse(&source, None) else {
-                return false;
-            };
-            let mut sites = Vec::new();
-            walk(
-                tree.root_node(),
-                source.as_bytes(),
-                (0, source.len()),
-                &mut sites,
-            );
-            // Bound retained source snapshots in large repositories. Eviction only
-            // recomputes deterministic analysis; it cannot change the result.
-            if self.js_bindings.len() >= 64 {
-                self.js_bindings.clear();
-            }
-            self.js_analysis_count += 1;
-            self.js_bindings
-                .insert(key.clone(), Bindings { source, sites });
+        if !self.js_bindings.contains_key(&r.file_path) {
+            self.analyze_script(&r.file_path, r.language);
         }
-        let b = &self.js_bindings[&key];
-        let start = b
-            .source
-            .split_inclusive('\n')
-            .take(r.line.saturating_sub(1) as usize)
-            .map(str::len)
-            .sum::<usize>();
+        let Some(b) = self.js_bindings.get(&r.file_path) else {
+            return false;
+        };
+        let Some(&start) = b.line_starts.get(r.line.saturating_sub(1) as usize) else {
+            return false;
+        };
         let at = start.saturating_add(r.column as usize);
         let receiver = r.reference_name.split('.').next().unwrap_or("");
         b.sites

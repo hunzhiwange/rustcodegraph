@@ -40,6 +40,7 @@ pub fn command_specs() -> Vec<CliCommandSpec> {
             name: "init [path]",
             description: "Initialize RustCodeGraph in a project directory",
             options: vec![
+                opt("-p, --path <path>", "Project path", None),
                 opt(
                     "-i, --index",
                     "Build the initial index after initialization",
@@ -61,13 +62,17 @@ pub fn command_specs() -> Vec<CliCommandSpec> {
         CliCommandSpec {
             name: "uninit [path]",
             description: "Remove RustCodeGraph from a project (deletes .rustcodegraph/ directory)",
-            options: vec![opt("-f, --force", "Skip confirmation prompt", None)],
+            options: vec![
+                opt("-p, --path <path>", "Project path", None),
+                opt("-f, --force", "Skip confirmation prompt", None),
+            ],
             responsibilities: vec!["confirm deletion", "remove .rustcodegraph directory"],
         },
         CliCommandSpec {
             name: "index [path]",
             description: "Index all files in the project",
             options: vec![
+                opt("-p, --path <path>", "Project path", None),
                 opt("-f, --force", "Index unsafe roots explicitly", None),
                 opt("-q, --quiet", "Suppress progress output", None),
                 opt(
@@ -85,7 +90,10 @@ pub fn command_specs() -> Vec<CliCommandSpec> {
         CliCommandSpec {
             name: "sync [path]",
             description: "Sync changes since last index",
-            options: vec![opt("-q, --quiet", "Suppress output", None)],
+            options: vec![
+                opt("-p, --path <path>", "Project path", None),
+                opt("-q, --quiet", "Suppress output", None),
+            ],
             responsibilities: vec!["open project", "run incremental sync"],
         },
         CliCommandSpec {
@@ -109,7 +117,10 @@ pub fn command_specs() -> Vec<CliCommandSpec> {
         CliCommandSpec {
             name: "status [path]",
             description: "Show index status and statistics",
-            options: vec![opt("-j, --json", "Output as JSON", None)],
+            options: vec![
+                opt("-p, --path <path>", "Project path", None),
+                opt("-j, --json", "Output as JSON", None),
+            ],
             responsibilities: vec!["inspect database", "surface backend and stale-index hints"],
         },
         CliCommandSpec {
@@ -181,7 +192,7 @@ pub fn command_specs() -> Vec<CliCommandSpec> {
         CliCommandSpec {
             name: "unlock [path]",
             description: "Remove a stale lock file that is blocking indexing",
-            options: vec![],
+            options: vec![opt("-p, --path <path>", "Project path", None)],
             responsibilities: vec!["delete stale lock after path validation"],
         },
         CliCommandSpec {

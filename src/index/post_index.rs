@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
+use crate::db::sqlite_adapter::SqliteResult;
 use crate::resolution::{lru_cache::LruCache, types::SourceFilter};
 
 // Cache only the outcome of cheap source predicates. Nodes, edges and source
@@ -29,16 +30,16 @@ pub(super) fn resolve_facade_reference_queue(
     project_root: &Path,
     full_rebuild: bool,
     progress: &mut IndexProgressCallback<'_>,
-) -> usize {
+) -> Result<usize, String> {
     const PHASE: &str = "Synthesizing graph";
     report_step(progress, PHASE, "Loading references", 0, 0);
-    let Ok(mut db) = DatabaseConnection::open(facade_database_path(project_root)) else {
-        return 0;
-    };
+    let mut db = DatabaseConnection::open(facade_database_path(project_root))
+        .map_err(|err| format!("failed to open reference queue: {err}"))?;
+    let generation = QueryBuilder::new(db.get_db())
+        .get_metadata("pending_graph_finalization")
+        .map_err(|err| format!("failed to read pending graph work: {err}"))?;
     let resolved = match db.with_deferred_wal(!full_rebuild, |db| {
-        let pending = QueryBuilder::new(db.get_db())
-            .get_unresolved_references_count()
-            .unwrap_or(0);
+        let pending = QueryBuilder::new(db.get_db()).get_unresolved_references_count()?;
         let bulk = full_rebuild && pending >= 150_000;
         if bulk {
             report_step(progress, PHASE, "Preparing edge indexes", 0, 0);
@@ -58,26 +59,28 @@ pub(super) fn resolve_facade_reference_queue(
                 0,
                 pending.max(0) as usize,
             );
-            let result = resolver.resolve_and_persist_batched(
+            let mut stats = crate::resolution::types::ResolutionStats::default();
+            resolver.resolve_batches(
                 Some(&mut |done, total| {
                     report_step(progress, PHASE, "Queued references", done, total);
                 }),
                 1000,
-            );
+                &mut stats,
+            )?;
             crate::utils::debug_rss("resolve:after resolve_and_persist_batched");
             report_step(progress, PHASE, "Chained calls", 0, 0);
             let chained =
                 resolver.resolve_chained_calls_via_conformance_with_progress(|done, total| {
                     report_step(progress, PHASE, "Chained calls", done, total)
-                });
+                })?;
             crate::utils::debug_rss("resolve:after chained");
             report_step(progress, PHASE, "Inherited members", 0, 0);
             let inherited_this =
                 resolver.resolve_deferred_this_member_refs_with_progress(|done, total| {
                     report_step(progress, PHASE, "Inherited members", done, total)
-                });
+                })?;
             crate::utils::debug_rss("resolve:after deferred_this");
-            let resolved = result.stats.resolved as usize + chained + inherited_this;
+            let resolved = stats.resolved as usize + chained + inherited_this;
             report_step(progress, PHASE, "Finalizing resolved edges", 0, 0);
             drop(resolver);
             if bulk {
@@ -91,12 +94,19 @@ pub(super) fn resolve_facade_reference_queue(
         Ok(resolved)
     }) {
         Ok(value) => value,
-        Err(_) => return 0,
+        Err(err) => return Err(format!("failed to resolve queued references: {err}")),
     };
     crate::utils::debug_rss("resolve:after drop(resolver)");
     // 合成边依赖最新持久化结果；先释放 resolver，避免同一连接上继续借用导致后续写入受限。
     report_step(progress, PHASE, "Dynamic dispatch", 0, 0);
-    let synthesized = synthesize_facade_dynamic_edges(project_root, full_rebuild, progress);
+    let synthesized = db
+        .with_deferred_wal(!full_rebuild, |db| {
+            let count = synthesize_facade_dynamic_edges(project_root, full_rebuild, db, progress)?;
+            report_step(progress, PHASE, "Finalizing dynamic edges", 0, 0);
+            Ok(count)
+        })
+        .map_err(|err| format!("failed to synthesize dynamic edges: {err}"))?;
+    drop(db);
     crate::utils::debug_rss("resolve:after synthesize");
     report_step(
         progress,
@@ -105,32 +115,42 @@ pub(super) fn resolve_facade_reference_queue(
         0,
         0,
     );
-    let removed = dedupe_facade_persisted_edges(project_root, full_rebuild, progress);
-    resolved.saturating_add(synthesized).saturating_sub(removed)
+    let removed =
+        dedupe_facade_persisted_edges(project_root, full_rebuild, generation.as_deref(), progress)?;
+    Ok(resolved.saturating_add(synthesized).saturating_sub(removed))
 }
 
-pub(super) fn dedupe_facade_persisted_edges(
+fn dedupe_facade_persisted_edges(
     project_root: &Path,
     full_rebuild: bool,
+    generation: Option<&str>,
     progress: &mut IndexProgressCallback<'_>,
-) -> usize {
-    let Ok(conn) = open_facade_database(project_root) else {
-        return 0;
-    };
-    let Ok(mut conn) = crate::db::index::WalWriteWindow::new(conn, !full_rebuild) else {
-        return 0;
-    };
-    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
-        return 0;
-    };
-    let removed = deduplicate_edge_rows(&tx, full_rebuild)
-        .and_then(|count| {
-            tx.commit()?;
-            Ok(count)
-        })
-        .unwrap_or_default();
+) -> Result<usize, String> {
+    let conn = open_facade_database(project_root)?;
+    let mut conn = crate::db::index::WalWriteWindow::new(conn, !full_rebuild)
+        .map_err(|err| format!("failed to prepare edge cleanup: {err}"))?;
+    let result = (|| -> rusqlite::Result<usize> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let removed = deduplicate_edge_rows(&tx, full_rebuild)?;
+        report_step(
+            progress,
+            "Finalizing index",
+            "Completing graph update",
+            0,
+            0,
+        );
+        // A concurrent writer may have committed a newer file batch. Only
+        // acknowledge our generation, atomically with its cleanup watermark.
+        tx.execute(
+            "DELETE FROM project_metadata WHERE key='pending_graph_finalization' AND value=?
+             AND NOT EXISTS (SELECT 1 FROM unresolved_refs)",
+            [generation],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    })();
     report_step(progress, "Finalizing index", "Closing edge database", 0, 0);
-    removed
+    result.map_err(|err| format!("failed to finalize stored edges: {err}"))
 }
 
 // edges.id is AUTOINCREMENT. Persist the last reconciled ID in the same
@@ -185,75 +205,28 @@ fn deduplicate_edge_rows(
     Ok(removed)
 }
 
-pub(super) fn synthesize_facade_dynamic_edges(
-    project_root: &Path,
-    full_rebuild: bool,
-    progress: &mut IndexProgressCallback<'_>,
-) -> usize {
-    let Ok(mut db) = DatabaseConnection::open(facade_database_path(project_root)) else {
-        return 0;
-    };
-    db.with_deferred_wal(!full_rebuild, |db| {
-        let count = synthesize_facade_dynamic_edges_inner(project_root, full_rebuild, db, progress);
-        report_step(
-            progress,
-            "Synthesizing graph",
-            "Finalizing dynamic edges",
-            0,
-            0,
-        );
-        Ok(count)
-    })
-    .unwrap_or_default()
-}
-
-fn synthesize_facade_dynamic_edges_inner(
+fn synthesize_facade_dynamic_edges(
     project_root: &Path,
     full_rebuild: bool,
     db: &mut DatabaseConnection,
     progress: &mut IndexProgressCallback<'_>,
-) -> usize {
+) -> SqliteResult<usize> {
     let mut report =
         |step: &str, done, total| report_step(progress, "Synthesizing graph", step, done, total);
-    report("Clearing old registrations", 0, 0);
-    // Vue and Laravel registrations may change in a different file from their callers.
-    // Recompute this pass's edges globally, including removal on unchanged files.
-    let _ = db.get_db().exec("DELETE FROM edges WHERE provenance = 'heuristic' AND json_extract(metadata, '$.synthesizedBy') IN ('pinia-store', 'vuex-dispatch', 'laravel-event')");
     report("Loading graph context", 0, 0);
-    if full_rebuild {
-        // 全量索引保持原行为：一次性 load 整库节点供合成上下文做 O(1) 内存查询。
-        let mut queries = QueryBuilder::new(db.get_db());
-        let nodes = queries.get_all_nodes().unwrap_or_default();
-        let files = queries
-            .get_all_files()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|file| file.path)
-            .collect::<Vec<_>>();
-        let mut ctx = FacadeSynthesisContext::new(project_root.to_path_buf(), nodes, files);
+    let mut queries = QueryBuilder::new(db.get_db());
+    // Incremental sync keeps a separate, on-demand WAL reader. Open it
+    // before the write savepoint so connection setup never waits on itself.
+    if !full_rebuild && let Some(mut ctx) = DbBackedSynthesisContext::open(project_root) {
         return synthesize_callback_edges_with_progress(&mut queries, &mut ctx, report);
     }
 
-    // 增量同步：每次单文件改动都全量 load 节点是 watch OOM 的主因。改为按需查 DB，
-    // 让内存占用从 O(全库) 降到 O(单次查询命中)。合成上下文用一条独立连接直查，
-    // 与负责写入的 `queries` 连接互不借用。两条连接读同一 WAL 库，产出与全量等价。
-    let mut queries = QueryBuilder::new(db.get_db());
-    let mut ctx = match DbBackedSynthesisContext::open(project_root) {
-        Some(ctx) => ctx,
-        // 第二条连接打不开时退回全量内存上下文，宁可慢/吃内存也不漏合成边。
-        None => {
-            let nodes = queries.get_all_nodes().unwrap_or_default();
-            FACADE_SYNTHESIS_NODES_LOADED.fetch_add(nodes.len() as u64, Ordering::Relaxed);
-            let files = queries
-                .get_all_files()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|file| file.path)
-                .collect::<Vec<_>>();
-            let mut ctx = FacadeSynthesisContext::new(project_root.to_path_buf(), nodes, files);
-            return synthesize_callback_edges_with_progress(&mut queries, &mut ctx, report);
-        }
-    };
+    let nodes = queries.get_all_nodes()?;
+    if !full_rebuild {
+        FACADE_SYNTHESIS_NODES_LOADED.fetch_add(nodes.len() as u64, Ordering::Relaxed);
+    }
+    let files = queries.get_all_file_paths()?;
+    let mut ctx = FacadeSynthesisContext::new(project_root.to_path_buf(), nodes, files);
     synthesize_callback_edges_with_progress(&mut queries, &mut ctx, report)
 }
 

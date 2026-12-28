@@ -26,6 +26,8 @@ impl<'db> ReferenceResolver<'db> {
             frameworks: Vec::new(),
             deferred_chain_refs: Vec::new(),
             deferred_this_member_refs: Vec::new(),
+            deferred_chain_ids: Vec::new(),
+            deferred_this_member_ids: Vec::new(),
             razor_usings_cache: HashMap::new(),
             js_bindings: HashMap::new(),
             js_analysis_count: 0,

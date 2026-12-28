@@ -45,8 +45,8 @@ fn case_008_prefix_positions() {
     for source in ["", "中文😀\r\nlast\n", "ab\nc", "a\rb"] {
         for offset in (0..=source.len()).filter(|&i| source.is_char_boundary(i)) {
             assert_eq!(
-                common::prefix_line_count(source, offset),
-                source[..offset].lines().count() as u64
+                common::line_offset(source, offset),
+                source[..offset].matches('\n').count() as u64
             );
         }
     }
