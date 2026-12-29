@@ -36,7 +36,12 @@ pub fn match_reference(
     reference: &UnresolvedRef,
     context: &mut dyn ResolutionContext,
 ) -> Option<ResolvedRef> {
-    if reference.language == Language::Blood && reference.reference_kind == ReferenceKind::Calls {
+    if reference.language == Language::Blood
+        && matches!(
+            reference.reference_kind,
+            ReferenceKind::Calls | ReferenceKind::References
+        )
+    {
         return crate::resolution::name_matcher::blood::resolve(reference, context);
     }
     if reference.language == Language::Arkts {

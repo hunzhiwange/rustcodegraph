@@ -513,6 +513,11 @@ pub(super) fn index_facade_database_inner(
                     let mut pending_edges = result
                         .unresolved_references
                         .iter()
+                        // Blood paths need receiver and namespace evidence from the resolver.
+                        .filter(|r| {
+                            language != Language::Blood
+                                || r.reference_kind != ReferenceKind::References
+                        })
                         .filter_map(pending_edge_from_unresolved_reference)
                         .collect::<Vec<_>>();
                     if matches!(

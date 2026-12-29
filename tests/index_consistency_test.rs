@@ -1021,3 +1021,216 @@ fn markup() -> str { "<Destination />" }"#,
     assert!(p.calls("pick").is_empty());
     assert!(p.calls("markup").is_empty());
 }
+
+#[test]
+fn blood_value_reads_and_callbacks_respect_scope_and_paths() {
+    let mut p = Project::new(&[
+        (
+            "app.blood",
+            r##"namespace app
+const K: u64 = 2
+const LONG_LIMIT: u64 = 8
+const COMBINED: u64 = K + util.LIMIT
+fn callback() {}
+fn direct<T>() {}
+fn run(input: util.Box) {
+    let f = callback
+    register(util.Box.handle, util.Box.save, util.worker)
+    direct<u64>()
+    let a = K + LONG_LIMIT + util.LIMIT
+    let x = "callback LONG_LIMIT util.worker"
+    // util.Box.handle ignored
+}
+fn hidden(callback: str, input: util.Box) {
+    let LONG_LIMIT = 3
+    let value = callback
+    consume(LONG_LIMIT)
+    direct<str>()
+    let text = "util.worker"
+    other.handle()
+    consume(input.save)
+}
+fn nested() {
+    if true { let LONG_LIMIT = 1
+        consume(LONG_LIMIT) }
+    consume(LONG_LIMIT)
+}
+fn receiver() { K.to_u64() }
+fn remote() { util.LIMIT.to_u64() }
+fn util() {}
+fn condition() { if true && 1 < util.LIMIT { return } }
+fn indexed() { consume(util.TABLE[0]) }
+fn default_arg(n: u64 = K) requires (n < LONG_LIMIT) {}
+fn read_field() { take(util.CONFIG.field) }
+"##,
+        ),
+        (
+            "lib.blood",
+            r##"namespace util
+pub const LIMIT: u64 = 5
+pub const TABLE: [u64] = [1]
+pub const CONFIG: Foo = Foo { field: 1 }
+pub struct Box { save: u64 }
+pub fn Box.handle() {}
+pub fn Box.save(b: Box) {}
+pub fn worker() {}
+"##,
+        ),
+        (
+            "other.blood",
+            r##"namespace other
+pub const LIMIT: u64 = 9
+pub fn worker() {}
+pub fn Wrong.handle() {}"##,
+        ),
+    ]);
+    p.index();
+    let mut refs = vec![];
+    for n in p.cg.get_nodes_in_file("app.blood") {
+        for e in p.cg.get_outgoing_edges(&n.id) {
+            if e.kind != EdgeKind::References {
+                continue;
+            }
+            let target = p.cg.get_node(&e.target).unwrap();
+            let tag = if target.kind == NodeKind::Constant {
+                "valueRef"
+            } else {
+                "fnRef"
+            };
+            assert_eq!(
+                e.metadata.as_ref().and_then(|m| m.get(tag)),
+                Some(&json!(true))
+            );
+            refs.push(format!(
+                "{}>{}@{}:{}",
+                n.name,
+                target.qualified_name,
+                e.line.unwrap(),
+                e.column.unwrap()
+            ));
+        }
+    }
+    refs.sort();
+    assert_eq!(
+        refs,
+        [
+            "COMBINED>app::K@4:22",
+            "COMBINED>util::LIMIT@4:26",
+            "condition>util::LIMIT@32:32",
+            "default_arg>app::K@34:24",
+            "default_arg>app::LONG_LIMIT@34:41",
+            "indexed>util::TABLE@33:23",
+            "nested>app::LONG_LIMIT@27:12",
+            "read_field>util::CONFIG@35:23",
+            "receiver>app::K@29:16",
+            "remote>util::LIMIT@30:14",
+            "run>app::K@11:12",
+            "run>app::LONG_LIMIT@11:16",
+            "run>app::callback@8:12",
+            "run>util::Box::handle@9:13",
+            "run>util::Box::save@9:30",
+            "run>util::LIMIT@11:29",
+            "run>util::worker@9:45"
+        ]
+    );
+}
+
+#[test]
+fn blood_pattern_bindings_mask_only_the_body_not_the_initializer() {
+    let mut p = Project::new(&[(
+        "scope.blood",
+        r#"namespace demo
+const K: u64 = 7
+fn callback() {}
+fn local(x: Option<u64>) {
+    if x is .Some(K) { take(K) }
+    for K in [1, 2] { take(K) }
+    let values = [K for K in [1, 2]]
+    run { callback => save(callback) }
+    match x { .Some(K) => take(K), _ => none() }
+    let f = |callback: u64| callback
+}
+fn read() {
+    let K = K + 1
+    take(K)
+}
+fn site() {}
+fn b() {}
+fn extra(x: Root) {
+    assert x is blood.cfg.Root.Local { site } && blood.Ordinal.index(site) == 1
+    let items = [site for arg in args if arg is blood.cfg.Arg.Site { site }]
+    while true {
+        let b = work.pop() ?? break
+        if b >= 3 { continue }
+    }
+}
+fn matched(x: Root) {
+    match x { Root.Local { site } => take(site) }
+    if x is Root.Local { site } && valid(site) { take(site) }
+    let assert Root.Local { site } = x
+    take(site)
+}
+"#,
+    )]);
+    p.index();
+    let mut sites = Vec::new();
+    for n in p.cg.get_nodes_in_file("scope.blood") {
+        for e in p.cg.get_outgoing_edges(&n.id) {
+            if e.kind == EdgeKind::References {
+                sites.push(format!(
+                    "{}>{}@{}",
+                    n.name,
+                    p.cg.get_node(&e.target).unwrap().name,
+                    e.line.unwrap()
+                ));
+            }
+        }
+    }
+    assert_eq!(sites, ["read>K@13"]);
+}
+
+#[test]
+fn blood_sync_drops_stale_value_refs_and_keeps_interpolation_positions() {
+    let mut p = Project::new(&[
+        (
+            "lib.blood",
+            "namespace shared\npub const CODE: u64 = 1\npub fn handler() {}",
+        ),
+        (
+            "app.blood",
+            r#"namespace shared
+fn render() {
+    "你好 $CODE"
+    register(handler)
+}"#,
+        ),
+    ]);
+    p.index();
+    let id = p.cg.get_nodes_by_name("render")[0].id.clone();
+    let mut sites =
+        p.cg.get_outgoing_edges(&id)
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::References)
+            .map(|e| {
+                (
+                    p.cg.get_node(&e.target).unwrap().name,
+                    e.line.unwrap(),
+                    e.column.unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+    sites.sort();
+    assert_eq!(
+        sites,
+        [("CODE".to_string(), 3, 13), ("handler".to_string(), 4, 13)]
+    );
+    p.write("app.blood", "namespace shared\nfn render() { handler() }");
+    p.sync();
+    assert!(
+        !p.cg
+            .get_outgoing_edges(&id)
+            .iter()
+            .any(|e| e.kind == EdgeKind::References)
+    );
+    assert_eq!(p.calls("render"), ["lib.blood#handler"]);
+}

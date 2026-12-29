@@ -13,6 +13,9 @@ pub(super) fn append_facade_function_ref_edges(
     nodes: &[Node],
     pending_edges: &mut Vec<RichFacadePendingEdge>,
 ) {
+    if language == Language::Blood {
+        return; // Native Blood extraction distinguishes value paths from call targets.
+    }
     let lines = source.lines().collect::<Vec<_>>();
     let mut seen = HashSet::new();
 

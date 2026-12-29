@@ -69,7 +69,11 @@ fn receiver_scope_effect_sets_and_nested_calls() {
     assert_eq!(graph.edges[1].source, nodes[1].id);
     assert_eq!(graph.edges[1].target, method.id);
     assert_eq!(graph.edges[1].provenance, Some(EdgeProvenance::TreeSitter));
-    let calls = graph.unresolved_references;
+    let calls = graph
+        .unresolved_references
+        .into_iter()
+        .filter(|r| r.reference_kind == ReferenceKind::Calls)
+        .collect::<Vec<_>>();
     assert_eq!(
         calls
             .iter()
@@ -160,6 +164,7 @@ fn trailing_closures_do_not_duplicate_wrapped_calls() {
     let calls = graph
         .unresolved_references
         .iter()
+        .filter(|r| r.reference_kind == ReferenceKind::Calls)
         .map(|r| r.reference_name.as_str())
         .collect::<Vec<_>>();
     assert_eq!(calls, ["apply", "prepare", "save", "items.map", "read"]);

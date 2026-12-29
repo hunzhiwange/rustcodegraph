@@ -156,7 +156,9 @@ pub(super) fn resolve_facade_pending_target<'a>(
     rust_source: Option<&(&str, Vec<usize>)>,
 ) -> Option<&'a Node> {
     // Blood calls are resolved from the original AST reference and its receiver.
-    if source.language == Language::Blood && pending.kind == EdgeKind::Calls {
+    if source.language == Language::Blood
+        && matches!(pending.kind, EdgeKind::Calls | EdgeKind::References)
+    {
         return None;
     }
     // Bare script calls still count toward symbol matching progress. Their

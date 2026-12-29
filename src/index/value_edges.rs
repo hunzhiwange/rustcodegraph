@@ -34,6 +34,12 @@ pub(super) fn resolve_facade_value_ref_edges(
         let Some(file_nodes) = nodes_by_file.get(file_path.as_str()) else {
             continue;
         };
+        if file_nodes
+            .first()
+            .is_some_and(|n| n.language == Language::Blood)
+        {
+            continue;
+        }
         let lines = source.lines().collect::<Vec<_>>();
         let depths = facade_line_brace_depths(source);
 

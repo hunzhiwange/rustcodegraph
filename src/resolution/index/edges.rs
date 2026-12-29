@@ -66,6 +66,16 @@ impl<'db> ReferenceResolver<'db> {
                         json!(resolved_by_name(reference.resolved_by)),
                     ),
                 ]);
+                if reference.original.language == crate::types::Language::Blood
+                    && reference.original.reference_kind == ReferenceKind::References
+                {
+                    let tag = if reference.target_node_id.starts_with("constant:") {
+                        "valueRef"
+                    } else {
+                        "fnRef"
+                    };
+                    metadata.insert(tag.to_owned(), json!(true));
+                }
                 if reference.original.reference_kind == ReferenceKind::FunctionRef {
                     metadata.insert("fnRef".to_string(), json!(true));
                 }
