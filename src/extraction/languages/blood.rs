@@ -19,6 +19,11 @@ impl LanguageExtractor for BloodExtractor {
         true
     }
 
+    fn get_return_type(&self, node: &SyntaxNode, _: &str) -> Option<String> {
+        node.child_for_field_name("return")
+            .map(|ty| ty.text.clone())
+    }
+
     fn get_visibility(&self, node: &SyntaxNode) -> Option<Visibility> {
         Some(visibility(node))
     }
@@ -107,7 +112,27 @@ fn signature(item: &SyntaxNode) -> String {
         .iter()
         .find(|n| matches!(n.node_type(), "{" | "=" | ";") || body.is_some_and(|b| b.id == n.id))
         .map_or(item.end_index, |n| n.start_index);
-    item.text[..end - item.start_index].trim().to_owned()
+    let mut sig = item.text[..end - item.start_index].trim().to_owned();
+    // A compact field signature lets other files resolve receivers without reopening source.
+    if item.node_type() == "struct_item" {
+        for field in item
+            .named_children
+            .iter()
+            .filter(|f| f.node_type() == "field")
+        {
+            if let (Some(key), Some(ty)) = (
+                field.child_for_field_name("name"),
+                field.child_for_field_name("type"),
+            ) {
+                sig.push_str(&format!(
+                    "\n    {}: {}",
+                    key.text,
+                    ty.text.replace('\n', " ")
+                ));
+            }
+        }
+    }
+    sig
 }
 
 fn visit_items(
@@ -235,7 +260,7 @@ fn visit_calls(item: &SyntaxNode, body: &SyntaxNode, caller: &str, ctx: &mut dyn
                 param.child_for_field_name("name"),
                 param.child_for_field_name("type"),
             ) {
-                params.insert(name.text.as_str(), impl_receiver(ty));
+                params.insert(name.text.as_str(), ty.text.as_str());
             }
         }
     }
@@ -255,21 +280,43 @@ fn visit_calls(item: &SyntaxNode, body: &SyntaxNode, caller: &str, ctx: &mut dyn
     let mut callbacks = HashMap::new();
     let mut stack = vec![body];
     while let Some(node) = stack.pop() {
-        // Blood expr_comp_node lowers [item for ...] to these two std calls.
-        if node.node_type() == "comprehension" {
-            for name in ["std.Vec.new", "std.Vec.push"] {
-                ctx.add_unresolved_reference(UnresolvedReferenceInput {
-                    from_node_id: caller.to_owned(),
-                    reference_name: name.to_owned(),
-                    reference_kind: ReferenceKind::Calls,
-                    line: Some(node.start_position.row + 1),
-                    column: Some(node.start_position.column),
-                    file_path: Some(ctx.file_path().to_owned()),
-                });
+        // Mirror expr_comp_node, ql_list_expr and expr_format_node. Calls
+        // written inside a quote belong to the generated code.
+        match node.node_type() {
+            "comprehension" => {
+                implicit_call(ctx, caller, node, "std.Vec.new");
+                implicit_call(ctx, caller, node, "std.Vec.push");
             }
-        }
-        if node.node_type() == "quote_expr" {
-            continue;
+            "quote_expr" => {
+                if let Some(list) = quoted_list(node) {
+                    implicit_call(ctx, caller, list, "std.Vec.push");
+                }
+                continue;
+            }
+            "string"
+                if !node
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| p.node_type() == "tagged_string")
+                    // A recovered dotted tag may be a sibling of the string.
+                    && !ctx.source().as_bytes().get(node.start_index.wrapping_sub(1)).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') =>
+            {
+                let mut hole = false;
+                for part in &node.named_children {
+                    match part.node_type() {
+                        "interpolation_name" | "interpolation_expression" => hole = true,
+                        "string_content" | "escape_sequence" | "string_dollar"
+                        | "string_dollar_raw"
+                            if hole =>
+                        {
+                            implicit_call(ctx, caller, part, "std.text.push");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
         if matches!(
             node.node_type(),
@@ -298,39 +345,83 @@ fn visit_calls(item: &SyntaxNode, body: &SyntaxNode, caller: &str, ctx: &mut dyn
                 b.name == base && b.start <= callee.start_index && callee.start_index < b.end
             });
             let via = local.and_then(|b| callbacks.get(&b.start));
-            if callee.node_type() == "member_expr"
-                && let Some(obj) = callee.child_for_field_name("object")
-                && obj.node_type() == "primary"
-                && obj
-                    .named_child(0)
-                    .is_some_and(|lit| lit.node_type() == "string")
-                && let Some(prop) = callee.child_for_field_name("property")
+            let object = callee.child_for_field_name("object");
+            let (literal, call) = object.map(initializer).unwrap_or_default();
+            // In x.next().read(), only next's result can own read. The
+            // initializer of x is evidence for x.read() alone.
+            let producer = if call.is_empty() {
+                local.map_or("", |b| b.producer)
+            } else {
+                call
+            };
+            let property = callee
+                .child_for_field_name("property")
+                .map(|p| p.text.as_str());
+            if !producer.is_empty()
+                && let Some(prop) = property
             {
-                ctx.add_reference_with_candidates(
-                    reference,
-                    vec![format!("std.text.{}", prop.text)],
-                );
-            } else if let Some(ty) = local
-                .filter(|_| via.is_none() || !params.contains_key(base))
-                .map(|b| b.ty)
-                .or_else(|| params.get(base).copied())
-            {
-                let candidates = if ty.is_empty() || member.is_empty() || member.contains('.') {
+                let pos = local
+                    .filter(|_| call.is_empty())
+                    .map_or(callee.start_index, |b| b.start.saturating_sub(1));
+                let (root, method) = producer.split_once('.').unwrap_or((producer, ""));
+                let receiver = locals
+                    .iter()
+                    .rev()
+                    .find(|b| b.name == root && b.start <= pos && pos < b.end)
+                    .map(|b| b.ty)
+                    .or_else(|| params.get(root).copied());
+                let hints = if call.is_empty() && member.contains('.') {
+                    vec![]
+                } else if let Some(ty) = receiver {
+                    if ty.is_empty() || method.is_empty() || method.contains('.') {
+                        vec![]
+                    } else {
+                        vec![
+                            "method".to_owned(),
+                            format!("{ty}.{method}"),
+                            prop.to_owned(),
+                        ]
+                    }
+                } else {
+                    vec!["return".to_owned(), producer.to_owned(), prop.to_owned()]
+                };
+                ctx.add_reference_with_candidates(reference, hints);
+            } else if let Some(ty) = (!literal.is_empty()).then_some(literal).or_else(|| {
+                local
+                    .filter(|_| via.is_none() || !params.contains_key(base))
+                    .map(|b| b.ty)
+                    .or_else(|| params.get(base).copied())
+            }) {
+                // Keep generic arguments for a producer's result, but use the
+                // nominal type to look up an ordinary method or struct.
+                // A generic inside a slice belongs to its element.
+                let ty = if ty.starts_with('[') {
+                    ty
+                } else {
+                    ty.split('<').next().unwrap_or(ty)
+                };
+                let member = if literal.is_empty() {
+                    member
+                } else {
+                    property.unwrap_or_default()
+                };
+                let candidates = if ty.is_empty() || member.is_empty() {
+                    Vec::new()
+                } else if member.contains('.') && via.is_none() && plain_path(callee) {
+                    vec!["field".to_owned(), ty.to_owned(), member.to_owned()]
+                } else if member.contains('.') {
                     Vec::new()
                 } else {
-                    // Built-in receiver types have standard library companions.
-                    let path = match ty {
-                        "str" => format!("std.text.{member}"),
-                        "[u8]" => format!("[u8].{member}"),
-                        "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64"
-                        | "f16" | "f32" | "f64" | "buf" => format!("std.{ty}.{member}"),
-                        _ if ty.starts_with('[') && ty.ends_with(']') && !ty.contains(';') => {
-                            format!("std.slice.{member}")
-                        }
-                        _ => format!("{ty}.{member}"),
-                    };
-                    if let Some(method) = via {
-                        vec![path, format!("{ty}.{method}")]
+                    let path = format!("{ty}.{member}");
+                    if let Some((method, is_method)) = via {
+                        vec![
+                            path,
+                            if *is_method {
+                                format!("{ty}.{method}")
+                            } else {
+                                (*method).to_owned()
+                            },
+                        ]
                     } else {
                         vec![path]
                     }
@@ -344,14 +435,83 @@ fn visit_calls(item: &SyntaxNode, body: &SyntaxNode, caller: &str, ctx: &mut dyn
     }
 }
 
+fn implicit_call(ctx: &mut dyn ExtractorContext, caller: &str, site: &SyntaxNode, path: &str) {
+    ctx.add_unresolved_reference(UnresolvedReferenceInput {
+        from_node_id: caller.to_owned(),
+        reference_name: path.to_owned(),
+        reference_kind: ReferenceKind::Calls,
+        line: Some(site.start_position.row + 1),
+        column: Some(site.start_position.column),
+        file_path: Some(ctx.file_path().to_owned()),
+    });
+}
+
+// A call result is deferred until the declaration is known. Never infer
+// the return type from a constructor-like name alone.
+fn initializer(mut node: &SyntaxNode) -> (&str, &str) {
+    if node.node_type() == "question_expr"
+        && let Some(inner) = node.named_child(0)
+    {
+        node = inner;
+    }
+    let Some(first) = node.named_child(0) else {
+        return ("", "");
+    };
+    match node.node_type() {
+        "construct_expr" if first.node_type() == "path" => (&first.text, ""),
+        "primary" => match first.node_type() {
+            "string" | "raw_string" => ("str", ""),
+            "list_expr"
+                if first
+                    .named_child(0)
+                    .is_some_and(|item| item.node_type() == "comprehension") =>
+            {
+                ("std.Vec", "")
+            }
+            "number" => (
+                [
+                    "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64",
+                ]
+                .into_iter()
+                .find(|suffix| first.text.ends_with(suffix))
+                .unwrap_or(""),
+                "",
+            ),
+            _ => ("", ""),
+        },
+        "call_expr" | "generic_call_expr" => {
+            let callee = node
+                .child_for_field_name("function")
+                .filter(|n| plain_path(n));
+            ("", callee.map_or("", |n| n.text.as_str()))
+        }
+        _ => ("", ""),
+    }
+}
+
+fn quoted_list(node: &SyntaxNode) -> Option<&SyntaxNode> {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.node_type() == "list_expr"
+            && n.named_children
+                .iter()
+                .any(|c| !matches!(c.node_type(), "line_comment" | "comprehension"))
+        {
+            return Some(n);
+        }
+        stack.extend(n.named_children.iter().rev());
+    }
+    None
+}
+
 // Track the enclosing method of v.scope(...) { mut v => ... }. Only the
 // resolver can confirm that its callback really receives the same type.
-fn record_callback<'a>(node: &'a SyntaxNode, callbacks: &mut HashMap<usize, &'a str>) {
+fn record_callback<'a>(node: &'a SyntaxNode, callbacks: &mut HashMap<usize, (&'a str, bool)>) {
     let Some(block) = node.child_for_field_name("body").or_else(|| {
         node.named_children
             .last()?
             .child_for_field_name("value")
-            .filter(|n| n.node_type() == "closure")
+            .filter(|n| matches!(n.node_type(), "closure" | "block"))
     }) else {
         return;
     };
@@ -365,11 +525,28 @@ fn record_callback<'a>(node: &'a SyntaxNode, callbacks: &mut HashMap<usize, &'a 
         return;
     };
     let callee = head.child_for_field_name("function").unwrap_or(head);
-    let Some((base, method)) = callee.text.split_once('.') else {
-        return;
-    };
-    if !method.contains('.') && param.text.strip_prefix("mut ").unwrap_or(&param.text) == base {
-        callbacks.insert(param.end_index, method);
+    let base = param.text.strip_prefix("mut ").unwrap_or(&param.text);
+    if let Some(method) = callee
+        .text
+        .strip_prefix(base)
+        .and_then(|s| s.strip_prefix('.'))
+        .filter(|s| !s.contains('.'))
+    {
+        callbacks.insert(param.end_index, (method, true));
+    } else {
+        // Free helpers pass the same receiver as an explicit mutable argument.
+        let call = if node.node_type() == "call_block_expr" {
+            head
+        } else {
+            node
+        };
+        if call
+            .named_children
+            .iter()
+            .any(|a| a.node_type() == "argument" && a.text.strip_prefix("mut ") == Some(base))
+        {
+            callbacks.insert(param.end_index, (&callee.text, false));
+        }
     }
 }
 
@@ -378,6 +555,7 @@ fn record_callback<'a>(node: &'a SyntaxNode, callbacks: &mut HashMap<usize, &'a 
 struct Binding<'a> {
     name: &'a str,
     ty: &'a str,
+    producer: &'a str,
     start: usize,
     end: usize,
 }
@@ -412,6 +590,7 @@ fn bind_pattern<'a>(
         };
         if let Some(name) = binding {
             locals.push(Binding {
+                producer: "",
                 ty: "",
                 name: &name.text,
                 start,
@@ -539,20 +718,13 @@ fn visit_values<'a>(
                         && locals.len() == before + 1
                         && locals[before].name == pattern.text
                     {
-                        locals[before].ty = node
-                            .child_for_field_name("type")
-                            .map(impl_receiver)
-                            .unwrap_or_else(|| {
-                                if node.child_for_field_name("value").is_some_and(|v| {
-                                    v.node_type() == "primary"
-                                        && v.named_child(0)
-                                            .is_some_and(|c| c.node_type() == "string")
-                                }) {
-                                    "str"
-                                } else {
-                                    ""
-                                }
-                            });
+                        if let Some(ty) = node.child_for_field_name("type") {
+                            locals[before].ty = ty.text.as_str();
+                        } else if let Some(v) = node.child_for_field_name("value") {
+                            let (ty, producer) = initializer(v);
+                            locals[before].ty = ty;
+                            locals[before].producer = producer;
+                        }
                     }
                     skip = Some(pattern.id);
                 }
@@ -560,6 +732,7 @@ fn visit_values<'a>(
             "block_params" | "closure_parameter" | "loop_state" => {
                 for name in identifiers(node) {
                     locals.push(Binding {
+                        producer: "",
                         ty: "",
                         name: &name.text,
                         start: node.end_index,

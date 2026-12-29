@@ -1398,3 +1398,128 @@ pub fn help() {}"#,
         ]
     );
 }
+
+#[test]
+fn blood_resolves_declared_fields_function_results_and_mutable_callback_receivers() {
+    let mut p = Project::new(&[
+        (
+            "app.blood",
+            r#"namespace demo
+fn local(mut x: lib.Panel, body: |mut lib.Panel| -> ()) {}
+fn emit() {}
+fn run(mut p: lib.Panel) {
+    p.group({ mut p => p.draw() })
+    local(mut p) { p => p.focus() }
+    lib.walk(mut p, |mut p| { p.show() })
+    lib.other(mut p, |mut p| { p.hidden() })
+    p.inner.values.len()
+    p.title.contains("x")
+    let created = lib.create()
+    created.paint()
+    created.value().hidden()
+    p.value().measure()
+    let parsed = p.value()
+    parsed.verify()
+    lib.create().refresh()
+    let n = 3u32
+    n.to_u64()
+    let list = [x for x in items]
+    list.clear()
+}
+fn compare(xs: Vec<u8>, nested: [Option<u64>]) { nested.len()
+    xs.view_of().eq(b"x") }
+fn tagged(n: u32) { let s = html.strict"item $n!" }
+fn format(n: u32) { let s = "item $n!" }
+fn prefix(n: u32) { let s = "item $n" }
+fn build() {
+    let q = quote { emit([1, 2]) }
+}
+fn shadow(create: fn() -> lib.Other) {
+    let t = create()
+    t.paint()
+}
+fn create() -> lib.Panel {}
+"#,
+        ),
+        (
+            "lib.blood",
+            r#"namespace lib
+pub struct Panel { inner: Inner, title: str }
+pub struct Inner { values: Vec<u64> }
+pub struct Other {}
+pub fn create() -> Panel {}
+pub fn walk(mut v: Panel, body: |mut Panel| -> ()) {}
+pub fn other(mut v: Panel, body: |mut Other| -> ()) {}
+pub fn Panel.group(mut v: Panel, body: |mut Panel| -> ()) {}
+pub fn Panel.value() -> Other {}
+pub fn Other.measure() {}
+pub fn Other.verify() {}
+pub fn Panel.draw() {}
+pub fn Panel.focus() {}
+pub fn Panel.show() {}
+pub fn Panel.hidden() {}
+pub fn Panel.paint() {}
+pub fn Panel.refresh() {}
+pub fn Other.paint() {}
+pub fn Other.refresh() {}
+namespace std
+pub fn std.Vec.len() {}
+pub fn std.Vec.view_of<T>(v: Vec<T>) -> [T] {}
+pub fn std.slice.len() {}
+pub fn std.slice.eq() {}
+pub fn std.bytes.eq() {}
+pub fn std.Vec.new() {}
+pub fn std.Vec.clear() {}
+pub fn std.Vec.push() {}
+pub fn std.text.push() {}
+pub fn std.text.contains() {}
+pub fn std.u32.to_u64() {}
+"#,
+        ),
+    ]);
+    p.index();
+    let mut edges = vec![];
+    for name in [
+        "build", "compare", "tagged", "format", "prefix", "run", "shadow",
+    ] {
+        let caller = p.cg.get_nodes_by_name(name).into_iter().next().unwrap();
+        for e in p.cg.get_outgoing_edges(&caller.id) {
+            if e.kind == EdgeKind::Calls {
+                edges.push(format!(
+                    "{name}>{}",
+                    p.cg.get_node(&e.target).unwrap().qualified_name
+                ));
+            }
+        }
+    }
+    edges.sort();
+    assert_eq!(
+        edges,
+        [
+            "build>std::std.Vec::push",
+            "compare>std::std.Vec::view_of",
+            "compare>std::std.bytes::eq",
+            "compare>std::std.slice::len",
+            "format>std::std.text::push",
+            "run>demo::local",
+            "run>lib::Other::measure",
+            "run>lib::Other::verify",
+            "run>lib::Panel::draw",
+            "run>lib::Panel::focus",
+            "run>lib::Panel::group",
+            "run>lib::Panel::paint",
+            "run>lib::Panel::refresh",
+            "run>lib::Panel::show",
+            "run>lib::Panel::value",
+            "run>lib::create",
+            "run>lib::other",
+            "run>lib::walk",
+            "run>std::std.Vec::clear",
+            "run>std::std.Vec::len",
+            "run>std::std.Vec::new",
+            "run>std::std.Vec::push",
+            "run>std::std.text::contains",
+            "run>std::std.u32::to_u64",
+        ]
+    );
+}
