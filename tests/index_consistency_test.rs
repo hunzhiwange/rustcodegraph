@@ -1234,3 +1234,167 @@ fn render() {
     );
     assert_eq!(p.calls("render"), ["lib.blood#handler"]);
 }
+
+#[test]
+fn blood_typed_locals_callbacks_and_prelude_method_values() {
+    let mut p = Project::new(&[
+        (
+            "app.blood",
+            r#"namespace demo
+fn callback() {}
+fn Local.run(x: Local) {}
+fn Local.group(mut x: Local, body: (mut Local) -> ()) {}
+fn Local.other(mut x: Local, body: |mut Other| -> ()) {}
+fn Local.kept(x: Local) {}
+fn Local.hidden(x: Local) {}
+fn main(mut x: Local) {
+    x.group() { x => x.kept() }
+    x.other() { mut x => x.hidden() }
+    let callback = make()
+    callback()
+    let list: Vec<u8> = Vec.new<u8>()
+    list.push(1)
+    if true {
+        let list: Local = make()
+        list.run()
+    }
+    list.push(2)
+    let f = Vec.new
+}"#,
+        ),
+        (
+            "vec.blood",
+            r#"namespace std
+pub fn std.Vec.new<T>() -> Vec<T> {}
+pub fn std.Vec.push<T>(mut v: Vec<T>, item: T) {}"#,
+        ),
+    ]);
+    p.index();
+    let caller = p.cg.get_nodes_by_name("main").into_iter().next().unwrap();
+    let mut targets =
+        p.cg.get_outgoing_edges(&caller.id)
+            .into_iter()
+            .filter(|e| matches!(e.kind, EdgeKind::Calls | EdgeKind::References))
+            .map(|e| {
+                format!(
+                    "{:?} {}",
+                    e.kind,
+                    p.cg.get_node(&e.target).unwrap().qualified_name
+                )
+            })
+            .collect::<Vec<_>>();
+    targets.sort();
+    targets.dedup();
+    assert_eq!(
+        targets,
+        [
+            "Calls demo::Local::group",
+            "Calls demo::Local::kept",
+            "Calls demo::Local::other",
+            "Calls demo::Local::run",
+            "Calls std::std.Vec::new",
+            "Calls std::std.Vec::push",
+            "References std::std.Vec::new"
+        ]
+    );
+}
+
+#[test]
+fn blood_generic_block_calls_quoted_code_and_constant_reads() {
+    let mut p = Project::new(&[
+        (
+            "app.blood",
+            r#"namespace demo
+fn emit() {}
+fn Pair.from_parts() {}
+fn seed() -> u64 { 1 }
+const K: u64 = seed()
+const OTHER: u64 = 0
+const demo.CONFIG: u64 = 1
+fn fail_msg() {}
+fn run(code: u32, bytes: [u8]) {
+    bytes.eq(bytes)
+    bytes.len()
+    fail_msg()
+    std.test.assert_msg(true, "ok")
+    std.test.fail_msg("no tag")
+    let out = ""
+    out.push("x")
+    "a.b".concat("c")
+    code.to_u64()
+    let Pair { n } = pair
+    Pair.from_parts()
+    let a = [v for v in xs]
+    let z = sub.LIMIT
+    let q = quote { emit(OTHER) }
+    std.rt.wrap<u64> { n => n }
+    std.test.help()
+    let x = CONFIG.field.n
+    match x {
+        .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+        _ => ()
+    }
+}"#,
+        ),
+        (
+            "lib.blood",
+            r#"namespace demo.sub
+pub const LIMIT: u64 = 9
+namespace std
+pub service std.r#test.Asserts {}
+pub fn std.r#test.assert_msg() {}
+pub fn std.r#test.assert_msg_tag() {}
+pub fn std.r#test.fail_msg() {}
+pub fn std.text.push() {}
+pub fn std.text.concat() {}
+pub fn std.slice.eq() {}
+pub fn std.bytes.eq() {}
+pub fn std.slice.len() {}
+pub fn std.u32.to_u64() {}
+pub fn std.Vec.new<T>() {}
+pub fn std.Vec.push<T>() {}
+namespace std.sync
+pub fn std.rt.wrap<T>() {}
+pub const std.os.EINTR: i32 = 1
+namespace std.r#test
+pub fn help() {}"#,
+        ),
+    ]);
+    p.index();
+    let mut edges = vec![];
+    for name in ["K", "run"] {
+        let caller = p.cg.get_nodes_by_name(name).into_iter().next().unwrap();
+        for e in p.cg.get_outgoing_edges(&caller.id) {
+            if matches!(e.kind, EdgeKind::Calls | EdgeKind::References) {
+                let target = p.cg.get_node(&e.target).unwrap();
+                if target.name == "eq" {
+                    assert_eq!(target.qualified_name, "std::std.bytes::eq");
+                }
+                edges.push(format!("{name} {:?} {}", e.kind, target.name));
+            }
+        }
+    }
+    edges.sort();
+    assert_eq!(
+        edges,
+        [
+            "K Calls seed",
+            "run Calls assert_msg_tag",
+            "run Calls concat",
+            "run Calls eq",
+            "run Calls fail_msg",
+            "run Calls fail_msg",
+            "run Calls from_parts",
+            "run Calls help",
+            "run Calls len",
+            "run Calls new",
+            "run Calls push",
+            "run Calls push",
+            "run Calls to_u64",
+            "run Calls wrap",
+            "run References CONFIG",
+            "run References EINTR",
+            "run References LIMIT"
+        ]
+    );
+}
