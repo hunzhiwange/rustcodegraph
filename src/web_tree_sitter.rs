@@ -110,6 +110,8 @@ impl Language {
             CodeLanguage::Lua
         } else if lower == "arkts" || lower.ends_with("/arkts.wasm") {
             CodeLanguage::Arkts
+        } else if lower == "blood" || lower.ends_with("/blood.wasm") {
+            CodeLanguage::Blood
         } else if lower == "cfml" || lower.ends_with("/cfml.wasm") {
             CodeLanguage::Cfml
         } else if lower == "cobol" || lower.ends_with("/cobol.wasm") {
@@ -359,6 +361,13 @@ fn native_language(language: CodeLanguage) -> Option<tree_sitter::Language> {
             }
             // SAFETY: pinned generated grammar exports a static ABI-14 language.
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_arkts) }.into())
+        }
+        CodeLanguage::Blood => {
+            unsafe extern "C" {
+                fn tree_sitter_blood() -> *const ();
+            }
+            // SAFETY: pinned generated grammar exports a static ABI-15 language.
+            Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_blood) }.into())
         }
         CodeLanguage::Cfml => {
             unsafe extern "C" {

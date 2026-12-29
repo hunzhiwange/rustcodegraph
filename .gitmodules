@@ -19,3 +19,6 @@
 [submodule "vendor/tree-sitter-arkts"]
 	path = vendor/tree-sitter-arkts
 	url = https://github.com/harmony-contrib/tree-sitter-arkts.git
+[submodule "vendor/tree-sitter-blood"]
+	path = vendor/tree-sitter-blood
+	url = https://github.com/hunzhiwange/blood-tree-sitter.git

@@ -345,6 +345,7 @@ pub fn language_name(language: Language) -> &'static str {
         Language::Erlang => "erlang",
         Language::Vbnet => "vbnet",
         Language::Arkts => "arkts",
+        Language::Blood => "blood",
         Language::Cfml => "cfml",
         Language::Cobol => "cobol",
         Language::Unknown => "unknown",

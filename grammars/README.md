@@ -1,7 +1,7 @@
 # Third-party grammars
 
 Third-party parser sources belong to upstream repositories, not this repository's
-Git blobs. The seven `vendor/tree-sitter-*` entries are Git submodules; their
+Git blobs. The eight `vendor/tree-sitter-*` entries are Git submodules; their
 committed gitlinks pin exact revisions. Other languages use Cargo dependencies.
 
 ## Build from a checkout
@@ -40,6 +40,7 @@ CI uses `actions/checkout` with `submodules: true` for this reason.
 | COBOL | [yutaro-sakamoto/tree-sitter-cobol](https://github.com/yutaro-sakamoto/tree-sitter-cobol) | `e99dbdc3d800d5fa2796476efd60af91f6b43d93` | prepared output |
 | CFML | [cfmleditor/tree-sitter-cfml](https://github.com/cfmleditor/tree-sitter-cfml) | `24051c091c9c1a69b36914533aee7aa3286d5526` | `cfml/src`, `cfscript/src` |
 | ArkTS | [harmony-contrib/tree-sitter-arkts](https://github.com/harmony-contrib/tree-sitter-arkts) | `56f7fc288715befe92c734d603f9e6bc3c65d2a8` | `src` |
+| Blood | [hunzhiwange/blood-tree-sitter v0.1.1](https://github.com/hunzhiwange/blood-tree-sitter/tree/v0.1.1) | `4f6b4503a19ea8a669be3b693d147652bb898893` | `src` |
 
 VB.NET and COBOL use CodeGraph patches originating from commit
 `15483713763f344ff30fb7df92bcf091c7bd9758`. The COBOL patch additionally

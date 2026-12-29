@@ -58,6 +58,7 @@ pub const NATIVE_GRAMMAR_REGISTRY: &[(&str, &str)] = &[
     ("cobol", "cobol"),
     ("cfml", "cfml"),
     ("arkts", "arkts"),
+    ("blood", "blood"),
 ];
 
 pub const EXTENSION_MAP: &[(&str, &str)] = &[
@@ -126,6 +127,7 @@ pub const EXTENSION_MAP: &[(&str, &str)] = &[
     (".sol", "solidity"),
     (".vb", "vbnet"),
     (".ets", "arkts"),
+    (".blood", "blood"),
     (".cfm", "cfml"),
     (".cfc", "cfml"),
     (".cfml", "cfml"),
@@ -426,6 +428,7 @@ pub fn get_language_display_name(language: Language) -> &'static str {
         Language::Erlang => "Erlang",
         Language::Vbnet => "VB.NET",
         Language::Arkts => "ArkTS",
+        Language::Blood => "Blood",
         Language::Cfml => "CFML",
         Language::Cobol => "COBOL",
         Language::Terraform => "Terraform",
@@ -483,6 +486,7 @@ pub fn language_key(language: &Language) -> String {
         Language::Erlang => "erlang",
         Language::Vbnet => "vbnet",
         Language::Arkts => "arkts",
+        Language::Blood => "blood",
         Language::Cfml => "cfml",
         Language::Cobol => "cobol",
         Language::Terraform => "terraform",
@@ -529,6 +533,7 @@ fn language_from_key(language: &str) -> Language {
         "erlang" => Language::Erlang,
         "vbnet" => Language::Vbnet,
         "arkts" => Language::Arkts,
+        "blood" => Language::Blood,
         "cfml" => Language::Cfml,
         "cobol" => Language::Cobol,
         "terraform" => Language::Terraform,

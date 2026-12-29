@@ -187,6 +187,8 @@ pub enum Language {
     Cfml,
     #[serde(rename = "arkts")]
     Arkts,
+    #[serde(rename = "blood")]
+    Blood,
     #[serde(rename = "unknown")]
     Unknown,
 }
@@ -232,6 +234,7 @@ pub const LANGUAGES: &[Language] = &[
     Language::Cobol,
     Language::Cfml,
     Language::Arkts,
+    Language::Blood,
     Language::Unknown,
 ];
 

@@ -45,6 +45,8 @@ pub mod typescript;
 
 #[path = "arkts.rs"]
 pub mod arkts;
+#[path = "blood.rs"]
+pub mod blood;
 #[path = "cfml.rs"]
 pub mod cfml;
 #[path = "cobol.rs"]
@@ -117,6 +119,7 @@ pub const EXTRACTOR_LANGUAGES: &[&str] = &[
     "cobol",
     "cfml",
     "arkts",
+    "blood",
     "terraform",
 ];
 
@@ -145,6 +148,7 @@ pub fn extractor_for(language: &str) -> Option<&'static dyn LanguageExtractor> {
         "objc" => Some(objc_extractor()),
         "nix" => Some(nix_extractor()),
         "arkts" => Some(&arkts::ARKTS_EXTRACTOR),
+        "blood" => Some(&blood::BLOOD_EXTRACTOR),
         "cfml" => Some(&cfml::CFML_EXTRACTOR),
         "cobol" => Some(&cobol::COBOL_EXTRACTOR),
         "vbnet" => Some(&vbnet::VBNET_EXTRACTOR),

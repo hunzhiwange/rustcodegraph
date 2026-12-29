@@ -28,6 +28,7 @@ try {
     ['solidity', 'src/parser.c'], ['erlang', 'src/parser.c'],
     ['cfml', 'cfml/src/parser.c'], ['cfml', 'cfscript/src/parser.c'],
     ['arkts', 'src/parser.c'], ['vbnet', 'grammar.js'], ['cobol', 'grammar.js'],
+    ['blood', 'src/parser.c'],
   ]) {
     if (!existsSync(join(root, 'vendor', `tree-sitter-${name}`, file))) {
       throw new Error(`Missing ${name} source. Run git submodule update --init first.`);
@@ -40,6 +41,7 @@ try {
     ['terraform', [['dialects/terraform/src', 'src']]],
     ['solidity', [['src', 'src']]], ['erlang', [['src', 'src']]],
     ['arkts', [['src', 'src'], ['common', 'common']]],
+    ['blood', [['src', 'src']]],
     ['cfml', [['cfml/src', 'cfml/src'], ['cfscript/src', 'cfscript/src'], ['common', 'common']]],
   ]) {
     const source = join(root, 'vendor', `tree-sitter-${name}`);

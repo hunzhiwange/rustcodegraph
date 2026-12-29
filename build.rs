@@ -11,6 +11,7 @@ fn main() {
         ("cfml", ".grammar-build/cfml/cfml", true),
         ("cfscript", ".grammar-build/cfml/cfscript", true),
         ("arkts", ".grammar-build/arkts", true),
+        ("blood", ".grammar-build/blood", true),
     ];
     // Fail clearly before compiling when a clone or grammar preparation is incomplete.
     for (_, dir, scanner) in grammars {
