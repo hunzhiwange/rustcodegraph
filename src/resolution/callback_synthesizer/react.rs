@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::db::queries::QueryBuilder;
 use crate::resolution::types::ResolutionContext;
-use crate::types::{Edge, EdgeKind, NodeKind};
+use crate::types::{Edge, EdgeKind, Language, NodeKind};
 
 use super::common::{
     MAX_CALLBACKS_PER_CHANNEL, MAX_JSX_CHILDREN, children_of_kind, edge, slice_lines,
@@ -79,7 +79,9 @@ pub(super) fn react_jsx_child_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge
         std::sync::LazyLock::new(|| Regex::new(r#"<([A-Z][A-Za-z0-9_]*)[\s/>]"#).unwrap());
     let mut edges = Vec::new();
     let mut seen = HashSet::new();
-    for file in ctx.get_all_files() {
+    // Generic type arguments and strings in other languages can look like JSX.
+    // Some contexts return all files, so also check the parent node below.
+    for file in ctx.javascript_candidate_files() {
         let Some(content) = ctx.read_matching_source(&file, SourceFilter::JsxChild) else {
             continue;
         };
@@ -88,6 +90,9 @@ pub(super) fn react_jsx_child_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge
             .into_iter()
             .filter(|node| {
                 matches!(
+                    node.language,
+                    Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+                ) && matches!(
                     node.kind,
                     NodeKind::Method | NodeKind::Function | NodeKind::Component
                 )
@@ -113,6 +118,9 @@ pub(super) fn react_jsx_child_edges(ctx: &mut dyn ResolutionContext) -> Vec<Edge
                 }
                 let child = ctx.get_nodes_by_name(&name).into_iter().find(|node| {
                     matches!(
+                        node.language,
+                        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+                    ) && matches!(
                         node.kind,
                         NodeKind::Component | NodeKind::Function | NodeKind::Class
                     )

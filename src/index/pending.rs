@@ -191,6 +191,10 @@ pub(super) fn facade_edge_node_dedupe_key(
     edge_kind: EdgeKind,
     is_fn_ref: bool,
 ) -> String {
+    // A trait impl and an inherent method may have the same qualified name.
+    if node.language == Language::Blood {
+        return node.id.clone();
+    }
     if edge_kind == EdgeKind::Calls || is_fn_ref {
         format!(
             "{}:{}:{}:{:?}",

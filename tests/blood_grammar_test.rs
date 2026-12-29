@@ -164,3 +164,22 @@ fn trailing_closures_do_not_duplicate_wrapped_calls() {
         .collect::<Vec<_>>();
     assert_eq!(calls, ["apply", "prepare", "save", "items.map", "read"]);
 }
+
+#[test]
+fn blood_preserves_multiline_docs() {
+    let source = "// First line.\n// Second line.\n// Third line.\npub fn go() {}";
+    let graph = extract_from_source("docs.blood", source, None, None);
+    assert_eq!(
+        graph.nodes[1].docstring.as_deref(),
+        Some("First line.\nSecond line.\nThird line.")
+    );
+}
+
+#[test]
+fn blood_string_contents_are_not_documentation() {
+    let source = "const TEXT: str = r#\"start\n-----END-----\"#\nfn plain() {}\n// first\n/// second\nfn documented() {}";
+    let graph = extract_from_source("docs.blood", source, None, None);
+    assert_eq!(graph.nodes[2].name, "plain");
+    assert_eq!(graph.nodes[2].docstring, None);
+    assert_eq!(graph.nodes[3].docstring.as_deref(), Some("first\nsecond"));
+}

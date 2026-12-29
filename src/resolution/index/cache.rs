@@ -32,6 +32,7 @@ impl<'db> ReferenceResolver<'db> {
             js_bindings: HashMap::new(),
             js_analysis_count: 0,
             member_types: HashMap::new(),
+            last_blood_caller: None,
             node_cache: LruCache::new(limit),
             file_cache: LruCache::new(content_limit),
             import_mapping_cache: LruCache::new(limit),
@@ -97,6 +98,7 @@ impl<'db> ReferenceResolver<'db> {
         // 派生结果，否则后续 resolver 可能看不到刚写入的图结构。
         self.member_types.clear();
         self.js_bindings.clear();
+        self.last_blood_caller = None;
         self.node_cache.clear();
         self.file_cache.clear();
         self.import_mapping_cache.clear();

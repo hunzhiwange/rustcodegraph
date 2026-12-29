@@ -155,6 +155,10 @@ pub(super) fn resolve_facade_pending_target<'a>(
     by_relaxed: &HashMap<String, Vec<&'a Node>>,
     rust_source: Option<&(&str, Vec<usize>)>,
 ) -> Option<&'a Node> {
+    // Blood calls are resolved from the original AST reference and its receiver.
+    if source.language == Language::Blood && pending.kind == EdgeKind::Calls {
+        return None;
+    }
     // Bare script calls still count toward symbol matching progress. Their
     // target must be chosen after checking lexical scope in the resolver.
     if pending.kind == EdgeKind::Calls

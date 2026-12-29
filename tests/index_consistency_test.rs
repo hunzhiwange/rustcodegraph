@@ -917,3 +917,107 @@ fn blood_receiver_scopes_survive_large_files_and_incremental_sync() {
         );
     }
 }
+
+#[test]
+fn blood_calls_require_a_callable_in_the_right_namespace_or_receiver() {
+    let mut p = Project::new(&[
+        (
+            "app.blood",
+            r#"namespace app
+struct Box {}
+fn Box.read(b: Box) {}
+fn run(b: Box, other: Other) {
+    b.read()
+    other.read()
+    helper()
+    std.path.join()
+    std.r#test.TempDir.close_quiet()
+    other.clone()
+    foreign()
+    self(b, other)
+}"#,
+        ),
+        ("local.blood", "namespace app\nfn helper() {}"),
+        ("lib.blood", "namespace std.path\npub fn join() {}"),
+        (
+            "test.blood",
+            "namespace std.r#test\npub fn TempDir.close_quiet() {}",
+        ),
+        (
+            "other.blood",
+            "namespace unrelated\nfn helper() {}\nfn Api.clone() {}\nfn Kv.close_quiet() {}\nfn Awk.join() {}",
+        ),
+        ("other.c", "void foreign(void) {}\nvoid self(void) {}"),
+    ]);
+    p.index();
+    let caller = p.cg.get_nodes_by_name("run").into_iter().next().unwrap();
+    let mut targets =
+        p.cg.get_outgoing_edges(&caller.id)
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| p.cg.get_node(&e.target).unwrap().qualified_name)
+            .collect::<Vec<_>>();
+    targets.sort();
+    assert_eq!(
+        targets,
+        [
+            "app::Box::read",
+            "app::helper",
+            "app::run",
+            "std.path::join",
+            "std.r#test::TempDir::close_quiet"
+        ]
+    );
+}
+
+#[test]
+fn blood_preserves_contains_for_trait_impl_and_same_named_inherent_method() {
+    let mut p = Project::new(&[(
+        "types.blood",
+        "namespace app\nstruct Box {}\nimpl Show for Box { fn show(b: Box) {} }\nfn Box.show(b: Box) {}",
+    )]);
+    p.index();
+    let methods = p.cg.get_nodes_by_name("show");
+    assert_eq!(methods.len(), 2);
+    for m in methods {
+        assert!(
+            p.cg.get_incoming_edges(&m.id)
+                .iter()
+                .any(|e| e.kind == EdgeKind::Contains)
+        );
+    }
+}
+
+#[test]
+fn blood_does_not_guess_ambiguous_private_or_callback_targets() {
+    let mut p = Project::new(&[
+        (
+            "run.blood",
+            "namespace demo\nfn run(f: fn() -> str) { f()\n ambiguous()\n other.hidden() }",
+        ),
+        ("a.blood", "namespace demo\nfn f() {}\nfn ambiguous() {}"),
+        ("b.blood", "namespace demo\nfn ambiguous() {}"),
+        ("other.blood", "namespace other\npriv fn hidden() {}"),
+    ]);
+    p.index();
+    assert_eq!(p.cg.get_nodes_by_name("run").len(), 1);
+    assert!(p.calls("run").is_empty());
+}
+
+#[test]
+fn blood_generic_types_and_strings_are_not_jsx() {
+    let mut p = Project::new(&[
+        (
+            "pack.blood",
+            r#"fn pick() -> Option<Destination> { .None }
+fn markup() -> str { "<Destination />" }"#,
+        ),
+        (
+            "widget.tsx",
+            "export function Destination() { return <span/>; }",
+        ),
+    ]);
+    p.index();
+    assert!(p.calls("pick").is_empty());
+    assert!(p.calls("markup").is_empty());
+}

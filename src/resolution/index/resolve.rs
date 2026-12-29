@@ -250,6 +250,10 @@ impl<'db> ReferenceResolver<'db> {
     }
 
     pub fn resolve_one(&mut self, reference: &UnresolvedRef) -> Option<ResolvedRef> {
+        if reference.language == Language::Blood && reference.reference_kind == ReferenceKind::Calls
+        {
+            return crate::resolution::name_matcher::blood::resolve(reference, self);
+        }
         if reference.language == Language::Arkts {
             return crate::resolution::import_resolver::resolve_arkts_reference(reference, self);
         }

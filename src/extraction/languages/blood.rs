@@ -10,7 +10,9 @@ pub const BLOOD_EXTRACTOR: BloodExtractor = BloodExtractor;
 impl LanguageExtractor for BloodExtractor {
     fn visit_node(&self, node: &SyntaxNode, ctx: &mut dyn ExtractorContext) -> bool {
         if node.node_type() != "source_file" {
-            return false;
+            // An ERROR root is not a declaration list. Generic traversal would
+            // turn recovered fragments of migration rule strings into symbols.
+            return true;
         }
         let path = ctx.file_path().to_owned();
         visit_items(node, &path, "", &mut HashMap::new(), ctx);
@@ -116,7 +118,24 @@ fn visit_items(
     ctx: &mut dyn ExtractorContext,
 ) {
     let mut prefix = scope.to_owned();
+    // The facade stores only a one-hop previous-sibling stub. Collect the
+    // whole adjacent run here, while the actual siblings are still available.
+    let mut comments = Vec::new();
     for item in &root.named_children {
+        if matches!(item.node_type(), "line_comment" | "doc_comment") {
+            let raw = item.text.as_str();
+            let line = raw
+                .strip_prefix("///")
+                .or_else(|| raw.strip_prefix("//!"))
+                .or_else(|| raw.strip_prefix("//"))
+                .unwrap_or(raw);
+            comments.push(line.trim());
+            continue;
+        }
+        let docstring = (!comments.is_empty())
+            .then(|| comments.join("\n").trim().to_owned())
+            .filter(|s| !s.is_empty());
+        comments.clear();
         let mut kind = match item.node_type() {
             "namespace_item" => {
                 prefix = identifiers(item)
@@ -175,6 +194,7 @@ fn visit_items(
         let extra = NodeExtra {
             qualified_name: Some(qualified),
             signature: Some(signature(item)),
+            docstring,
             ..Default::default()
         };
         let owner = types.get(&container);
@@ -189,7 +209,7 @@ fn visit_items(
         match kind {
             NodeKind::Function | NodeKind::Method => {
                 if let Some(body) = item.child_for_field_name("body") {
-                    visit_calls(body, &node.id, ctx);
+                    visit_calls(item, body, &node.id, ctx);
                 }
             }
             NodeKind::Constant => {}
@@ -203,7 +223,18 @@ fn visit_items(
     }
 }
 
-fn visit_calls(body: &SyntaxNode, caller: &str, ctx: &mut dyn ExtractorContext) {
+fn visit_calls(item: &SyntaxNode, body: &SyntaxNode, caller: &str, ctx: &mut dyn ExtractorContext) {
+    let mut params = HashMap::new();
+    if let Some(list) = item.child_for_field_name("parameters") {
+        for param in &list.named_children {
+            if let (Some(name), Some(ty)) = (
+                param.child_for_field_name("name"),
+                param.child_for_field_name("type"),
+            ) {
+                params.insert(name.text.as_str(), impl_receiver(ty));
+            }
+        }
+    }
     let mut stack = vec![body];
     while let Some(node) = stack.pop() {
         if matches!(node.node_type(), "call_expr" | "generic_call_expr" | "call_block_expr")
@@ -211,14 +242,26 @@ fn visit_calls(body: &SyntaxNode, caller: &str, ctx: &mut dyn ExtractorContext) 
             // A trailing block may wrap a call already visited below.
             && !matches!(callee.node_type(), "call_expr" | "generic_call_expr")
         {
-            ctx.add_unresolved_reference(UnresolvedReferenceInput {
+            let reference = UnresolvedReferenceInput {
                 from_node_id: caller.to_owned(),
                 reference_name: callee.text.clone(),
                 reference_kind: ReferenceKind::Calls,
                 line: Some(callee.start_position.row + 1),
                 column: Some(callee.start_position.column),
                 file_path: Some(ctx.file_path().to_owned()),
-            });
+            };
+            // A bound parameter shadows any global with the same spelling.
+            let (base, member) = callee.text.split_once('.').unwrap_or((&callee.text, ""));
+            if let Some(ty) = params.get(base) {
+                let candidates = if member.is_empty() || member.contains('.') {
+                    Vec::new()
+                } else {
+                    vec![format!("{ty}.{member}")]
+                };
+                ctx.add_reference_with_candidates(reference, candidates);
+            } else {
+                ctx.add_unresolved_reference(reference);
+            }
         }
         stack.extend(node.named_children.iter().rev());
     }

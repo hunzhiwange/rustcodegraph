@@ -172,7 +172,12 @@ impl TreeSitterExtractor {
         let qualified_name = extra
             .qualified_name
             .unwrap_or_else(|| self.build_qualified_name(name));
-        let docstring = extra_docstring.or_else(|| get_preceding_docstring(node, &self.source));
+        let docstring = if self.language == Language::Blood {
+            // Only AST comments are documentation, never raw multiline string contents.
+            extra_docstring
+        } else {
+            extra_docstring.or_else(|| get_preceding_docstring(node, &self.source))
+        };
         let _generated = is_generated_file(&self.file_path);
         let signature = extra_signature.or_else(|| {
             self.extractor
@@ -366,4 +371,20 @@ impl TreeSitterExtractor {
             },
         )
     }
+}
+
+#[cfg(test)]
+#[test]
+fn blood_error_root_does_not_promote_recovered_fragments() {
+    // Migration data can produce an ERROR root with declaration-like children.
+    let mut root = get_parser(Language::Blood)
+        .unwrap()
+        .parse("struct Phantom {}", None)
+        .unwrap()
+        .root_node;
+    root.node_type = "ERROR".into();
+    root.is_error = true;
+    let mut extractor = TreeSitterExtractor::new("migration.blood", "struct Phantom {}", None);
+    extractor.visit_node(&root);
+    assert!(extractor.nodes.is_empty());
 }

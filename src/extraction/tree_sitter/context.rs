@@ -40,6 +40,17 @@ impl ExtractorContext for CoreExtractorContext<'_> {
         });
     }
 
+    fn add_reference_with_candidates(
+        &mut self,
+        reference: UnresolvedReferenceInput,
+        candidates: Vec<String>,
+    ) {
+        self.add_unresolved_reference(reference);
+        if let Some(last) = self.inner.unresolved_references.last_mut() {
+            last.candidates = Some(candidates);
+        }
+    }
+
     fn push_scope(&mut self, node_id: String) {
         self.inner.node_stack.push(node_id);
     }

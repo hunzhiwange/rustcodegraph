@@ -148,7 +148,16 @@ impl<'db> ResolutionContext for ReferenceResolver<'db> {
     }
 
     fn get_node_by_id(&mut self, id: &str) -> Option<Node> {
-        self.queries.get_node_by_id(id).unwrap_or(None)
+        if let Some(caller) = &self.last_blood_caller
+            && caller.id == id
+        {
+            return Some(caller.clone());
+        }
+        let node = self.queries.get_node_by_id(id).unwrap_or(None)?;
+        if node.language == Language::Blood {
+            self.last_blood_caller = Some(node.clone());
+        }
+        Some(node)
     }
 
     fn get_import_mappings(&mut self, file_path: &str, language: Language) -> Vec<ImportMapping> {

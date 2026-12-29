@@ -8,6 +8,7 @@
 //! 中文维护提示：这里的顺序本身就是行为。越靠前的策略越精确，后面的 fuzzy
 //! 只作为低置信度兜底，调整顺序会直接影响图边质量。
 
+pub(crate) mod blood;
 mod chains;
 mod common;
 mod cpp;
@@ -35,6 +36,9 @@ pub fn match_reference(
     reference: &UnresolvedRef,
     context: &mut dyn ResolutionContext,
 ) -> Option<ResolvedRef> {
+    if reference.language == Language::Blood && reference.reference_kind == ReferenceKind::Calls {
+        return crate::resolution::name_matcher::blood::resolve(reference, context);
+    }
     if reference.language == Language::Arkts {
         return crate::resolution::import_resolver::resolve_arkts_reference(reference, context);
     }

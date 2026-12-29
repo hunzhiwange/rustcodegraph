@@ -49,6 +49,7 @@ pub struct ReferenceResolver<'db> {
     js_bindings: HashMap<String, js_bindings::Bindings>,
     js_analysis_count: usize,
     member_types: HashMap<String, HashMap<String, String>>,
+    last_blood_caller: Option<Node>,
     node_cache: LruCache<String, Vec<Node>>,
     file_cache: LruCache<String, Option<String>>,
     import_mapping_cache: LruCache<String, Arc<[ImportMapping]>>,

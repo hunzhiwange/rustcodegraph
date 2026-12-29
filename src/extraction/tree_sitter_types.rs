@@ -61,6 +61,13 @@ pub trait ExtractorContext {
     fn visit_node(&mut self, node: &SyntaxNode);
     fn visit_function_body(&mut self, body: &SyntaxNode, function_id: &str);
     fn add_unresolved_reference(&mut self, reference: UnresolvedReferenceInput);
+    fn add_reference_with_candidates(
+        &mut self,
+        reference: UnresolvedReferenceInput,
+        _candidates: Vec<String>,
+    ) {
+        self.add_unresolved_reference(reference);
+    }
     fn push_scope(&mut self, node_id: String);
     fn pop_scope(&mut self);
 
