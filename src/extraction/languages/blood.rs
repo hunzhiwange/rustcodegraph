@@ -1,14 +1,31 @@
-use crate::extraction::tree_sitter_types::LanguageExtractor;
+use crate::extraction::tree_sitter_types::{
+    ExtractorContext, LanguageExtractor, NodeExtra, UnresolvedReferenceInput,
+};
+use crate::types::{NodeKind, ReferenceKind, Visibility};
+use crate::web_tree_sitter::SyntaxNode;
+use std::collections::HashMap;
+
 pub struct BloodExtractor;
 pub const BLOOD_EXTRACTOR: BloodExtractor = BloodExtractor;
 impl LanguageExtractor for BloodExtractor {
-    fn is_exported(&self, node: &crate::web_tree_sitter::SyntaxNode, _source: &str) -> bool {
-        node.named_children
-            .iter()
-            .any(|child| child.node_type == "visibility" && child.text == "pub")
+    fn visit_node(&self, node: &SyntaxNode, ctx: &mut dyn ExtractorContext) -> bool {
+        if node.node_type() != "source_file" {
+            return false;
+        }
+        let path = ctx.file_path().to_owned();
+        visit_items(node, &path, "", &mut HashMap::new(), ctx);
+        true
+    }
+
+    fn get_visibility(&self, node: &SyntaxNode) -> Option<Visibility> {
+        Some(visibility(node))
+    }
+
+    fn is_exported(&self, node: &SyntaxNode, _: &str) -> bool {
+        visibility(node) == Visibility::Public
     }
     fn function_types(&self) -> &[&'static str] {
-        &["fn_item"]
+        &["fn_item", "test_item"]
     }
     fn class_types(&self) -> &[&'static str] {
         &[]
@@ -32,7 +49,7 @@ impl LanguageExtractor for BloodExtractor {
         &[]
     }
     fn call_types(&self) -> &[&'static str] {
-        &["call_expr", "generic_call_expr"]
+        &["call_expr", "generic_call_expr", "call_block_expr"]
     }
     fn variable_types(&self) -> &[&'static str] {
         &["const_item"]
@@ -45,5 +62,164 @@ impl LanguageExtractor for BloodExtractor {
     }
     fn params_field(&self) -> &'static str {
         "parameters"
+    }
+}
+
+fn visibility(item: &SyntaxNode) -> Visibility {
+    match item
+        .named_children
+        .iter()
+        .find(|n| n.node_type() == "visibility")
+        .map(|n| n.text.as_str())
+    {
+        Some("pub") => Visibility::Public,
+        Some("priv") => Visibility::Private,
+        _ => Visibility::Internal,
+    }
+}
+
+fn identifiers(node: &SyntaxNode) -> impl Iterator<Item = &SyntaxNode> {
+    node.named_children
+        .iter()
+        .filter(|n| matches!(n.node_type(), "identifier" | "raw_identifier"))
+}
+
+// Keep the type path but omit generic arguments in impl<T> Show for Box<T>.
+fn impl_receiver(target: &SyntaxNode) -> &str {
+    if target.node_type() == "type_path"
+        && let Some(segment) = target
+            .named_children
+            .iter()
+            .rfind(|n| n.node_type() == "type_segment")
+        && let Some(name) = segment.named_child(0)
+    {
+        return &target.text[..name.end_index - target.start_index];
+    }
+    &target.text
+}
+
+fn signature(item: &SyntaxNode) -> String {
+    let body = item.child_for_field_name("body");
+    let end = item
+        .children
+        .iter()
+        .find(|n| matches!(n.node_type(), "{" | "=" | ";") || body.is_some_and(|b| b.id == n.id))
+        .map_or(item.end_index, |n| n.start_index);
+    item.text[..end - item.start_index].trim().to_owned()
+}
+
+fn visit_items(
+    root: &SyntaxNode,
+    scope: &str,
+    receiver: &str,
+    types: &mut HashMap<String, String>,
+    ctx: &mut dyn ExtractorContext,
+) {
+    let mut prefix = scope.to_owned();
+    for item in &root.named_children {
+        let mut kind = match item.node_type() {
+            "namespace_item" => {
+                prefix = identifiers(item)
+                    .map(|n| n.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                continue;
+            }
+            "impl_item" => {
+                if let Some(target) = item.child_for_field_name("type") {
+                    visit_items(item, &prefix, impl_receiver(target), types, ctx);
+                }
+                continue;
+            }
+            "fn_item" | "test_item" => NodeKind::Function,
+            "struct_item" => NodeKind::Struct,
+            "enum_item" => NodeKind::Enum,
+            "trait_item" => NodeKind::Trait,
+            "service_item" => NodeKind::Interface,
+            "const_item" => NodeKind::Constant,
+            "type_item" => NodeKind::TypeAlias,
+            _ => continue,
+        };
+
+        // The facade retains the last repeated name field. Earlier direct
+        // identifiers in the same dotted name form the explicit receiver.
+        let Some(key) = item.child_for_field_name("name") else {
+            continue;
+        };
+        let name = if item.node_type() == "test_item" {
+            key.text
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(&key.text)
+        } else {
+            &key.text
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let mut container = receiver.to_owned();
+        for part in identifiers(item).take_while(|n| n.start_index < key.start_index) {
+            if !container.is_empty() {
+                container.push('.');
+            }
+            container.push_str(&part.text);
+        }
+        if !container.is_empty() && kind == NodeKind::Function {
+            kind = NodeKind::Method;
+        }
+        let qualified = [prefix.as_str(), container.as_str(), name]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("::");
+        let extra = NodeExtra {
+            qualified_name: Some(qualified),
+            signature: Some(signature(item)),
+            ..Default::default()
+        };
+        let owner = types.get(&container);
+        if let Some(id) = owner {
+            ctx.push_scope(id.clone());
+        }
+        let created = ctx.create_node(kind, name, item, extra);
+        if owner.is_some() {
+            ctx.pop_scope();
+        }
+        let Some(node) = created else { continue };
+        match kind {
+            NodeKind::Function | NodeKind::Method => {
+                if let Some(body) = item.child_for_field_name("body") {
+                    visit_calls(body, &node.id, ctx);
+                }
+            }
+            NodeKind::Constant => {}
+            _ => {
+                types.insert(name.to_owned(), node.id);
+                if matches!(kind, NodeKind::Trait | NodeKind::Interface) {
+                    visit_items(item, &prefix, name, types, ctx);
+                }
+            }
+        }
+    }
+}
+
+fn visit_calls(body: &SyntaxNode, caller: &str, ctx: &mut dyn ExtractorContext) {
+    let mut stack = vec![body];
+    while let Some(node) = stack.pop() {
+        if matches!(node.node_type(), "call_expr" | "generic_call_expr" | "call_block_expr")
+            && let Some(callee) = node.child_for_field_name("function")
+            // A trailing block may wrap a call already visited below.
+            && !matches!(callee.node_type(), "call_expr" | "generic_call_expr")
+        {
+            ctx.add_unresolved_reference(UnresolvedReferenceInput {
+                from_node_id: caller.to_owned(),
+                reference_name: callee.text.clone(),
+                reference_kind: ReferenceKind::Calls,
+                line: Some(callee.start_position.row + 1),
+                column: Some(callee.start_position.column),
+                file_path: Some(ctx.file_path().to_owned()),
+            });
+        }
+        stack.extend(node.named_children.iter().rev());
     }
 }

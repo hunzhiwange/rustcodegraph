@@ -215,6 +215,10 @@ pub(super) const FACADE_NATIVE_MAX_BYTES: usize = 128 * 1024;
 pub(super) const FACADE_NATIVE_MAX_LINES: usize = 5_000;
 
 pub(super) fn should_index_with_native_parser(language: Language, source: &str) -> bool {
+    // The fallback scanner cannot reconstruct Blood receiver or impl scopes.
+    if language == Language::Blood {
+        return true;
+    }
     // JS/TS files admitted by discovery must retain AST scopes even above the legacy fallback thresholds.
     // Other languages retain their existing fallback policy.
     let js_ts = matches!(

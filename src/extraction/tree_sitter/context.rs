@@ -35,7 +35,7 @@ impl ExtractorContext for CoreExtractorContext<'_> {
             line: reference.line.unwrap_or(0) as u64,
             column: reference.column.unwrap_or(0) as u64,
             file_path: reference.file_path,
-            language: None,
+            language: (self.inner.language == Language::Blood).then_some(Language::Blood),
             candidates: None,
         });
     }

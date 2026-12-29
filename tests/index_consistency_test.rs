@@ -882,3 +882,38 @@ fn unreadable_subtree_does_not_delete_its_graph() {
     }
     assert_eq!(p.cg.get_nodes_by_name("keepDuringError").len(), 1);
 }
+
+#[test]
+fn blood_receiver_scopes_survive_large_files_and_incremental_sync() {
+    let source =
+        "namespace demo.core\nstruct Reader {}\nfn Reader.load() { ready() }\nfn ready() {}";
+    let large = format!("{source}{}", "\n".repeat(5100));
+    let mut p = Project::new(&[("reader.blood", &large)]);
+    p.index();
+    for callee in ["ready", "changed"] {
+        if callee == "changed" {
+            p.write("reader.blood", &source.replace("ready", callee));
+            p.sync();
+        }
+        let nodes = p.cg.get_nodes_in_file("reader.blood");
+        let find = |q: &str| {
+            nodes
+                .iter()
+                .find(|n| n.qualified_name == q)
+                .unwrap_or_else(|| panic!("missing {q}: {nodes:?}"))
+        };
+        let ty = find("demo.core::Reader");
+        let method = find("demo.core::Reader::load");
+        let target = find(&format!("demo.core::{callee}"));
+        assert!(
+            p.cg.get_outgoing_edges(&ty.id)
+                .iter()
+                .any(|e| e.kind == EdgeKind::Contains && e.target == method.id)
+        );
+        assert!(
+            p.cg.get_outgoing_edges(&method.id)
+                .iter()
+                .any(|e| e.kind == EdgeKind::Calls && e.target == target.id)
+        );
+    }
+}

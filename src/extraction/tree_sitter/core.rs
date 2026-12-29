@@ -160,8 +160,10 @@ impl TreeSitterExtractor {
         let extra_visibility = extra.visibility;
         let extra_is_exported = extra.is_exported;
         let extra_docstring = extra.docstring;
-        // Erlang overloads can share both the bare name and source line.
-        let identity = if self.language == Language::Erlang && kind == NodeKind::Function {
+        // Blood receivers and Erlang overloads can share a bare name and source line.
+        let identity = if self.language == Language::Blood
+            || (self.language == Language::Erlang && kind == NodeKind::Function)
+        {
             extra.qualified_name.as_deref().unwrap_or(name)
         } else {
             name
